@@ -32,6 +32,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 ROUTE = "/api/seo/sitemap-products"
+SMPH_CATEGORY_ID = ObjectId()
 
 
 def _closed_port() -> int:
@@ -76,11 +77,23 @@ def seeded(app_module, shared_client):
     """
     tag = "smph-" + uuid.uuid4().hex[:8]
     docs = [
-        {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-b", "isActive": True},
-        {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-a", "isActive": True},
+        # Publicly visible: SEO-approved (publication policy). A product without approval is excluded.
+        {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-b", "isActive": True,
+         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1},
+        {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-a", "isActive": True,
+         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1},
         {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-hidden", "isActive": False},
     ]
     client = shared_client
+    # Eligible supply for the two visible products: a GST-verified seller with an active listing.
+    seller_id = ObjectId()
+    users = [{"_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+              "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
+               "sellerStatus": "active"}]
+    listings = [
+        {"tag": tag, "productId": d["_id"], "sellerId": seller_id, "status": "active", "isActive": True}
+        for d in docs[:2]
+    ]
 
     async def insert():
         # Created on the portal loop itself, so it is bound to the same loop as the requests.
@@ -88,6 +101,12 @@ def seeded(app_module, shared_client):
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
             await c[DB_NAME].products.insert_many(docs)
+            # Category version gate: the visible products are stamped with the category
+            # version, as the SEO worker would leave them. The category must exist.
+            await c[DB_NAME].categories.update_one(
+                {"_id": SMPH_CATEGORY_ID}, {"$set": {"seoVersion": 1}}, upsert=True)
+            await c[DB_NAME].users.insert_many(users)
+            await c[DB_NAME].sellerListings.insert_many(listings)
         finally:
             c.close()
 
@@ -96,6 +115,8 @@ def seeded(app_module, shared_client):
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
             await c[DB_NAME].products.delete_many({"tag": tag})
+            await c[DB_NAME].sellerListings.delete_many({"tag": tag})
+            await c[DB_NAME].users.delete_many({"tag": tag})
         finally:
             c.close()
 

@@ -619,6 +619,9 @@ def create_manufacturer_router(db, require_admin, require_auth, require_verified
                 "createdBy": admin["_id"]
             }
             await db.products.insert_one(product_doc)
+            # Queue SEO for the approved product. Never fails the approval.
+            from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+            await _enqueue_seo_product(db, product_doc["_id"], "product_request_approved")
             
             # Update request
             await db.productRequests.update_one(

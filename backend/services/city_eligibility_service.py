@@ -8,8 +8,11 @@ Approved rules:
   or users.sellerStatus in {"suspended", "banned"}.
   A missing sellerStatus is NOT an exclusion. canLogin is not an exclusion.
 - Product must be active (isActive != false) with a non-empty slug.
-- City: a listing matches a city if any of city / sellerCity / seller.profile.city
-  (trimmed, lowercased) equals it.
+- City: the seller's CANONICAL city (services/seller_city.py): users.profile.city
+  (trimmed, lowercased); top-level users.city only when profile.city is blank.
+  Listing-level city / sellerCity are NOT location sources and are ignored.
+  Each seller therefore maps to exactly one city, so a conflicting listing field
+  cannot count the same seller in two cities.
 - city intent:      >= 1 eligible listing in the city.
 - price intent:     >= 1 eligible listing with a pricingTiers[].pricePerUnit that is
                     numeric (double/int/long/decimal) and > 0. No top-level or
@@ -22,6 +25,14 @@ If more than `max_pairs` groups exist, PairOverflowError is raised.
 """
 
 from typing import Any, Dict, List
+
+from services.seller_city import normalize_city, seller_city_expr
+from services.publication_eligibility import (
+    PUBLISHABLE_SELLER_STATUSES,
+    product_visibility_stage,
+    publishable_seller_match,
+)
+from services.seo_category_events import category_version_lookup_stages
 
 NUMERIC_TYPES = ["double", "int", "long", "decimal"]
 
@@ -38,43 +49,41 @@ class PairOverflowError(RuntimeError):
         self.max_pairs = max_pairs
 
 
-def _norm_city(path: str) -> Dict[str, Any]:
-    """Lowercased, trimmed value of `path`, or [] when empty (so it drops out of the set)."""
-    value = {"$trim": {"input": {"$toLower": {"$ifNull": [path, ""]}}}}
-    return {"$cond": [{"$eq": [value, ""]}, [], [value]]}
-
-
-def _city_values_expr() -> Dict[str, Any]:
-    """Set of distinct, non-empty normalised city strings a listing matches on."""
-    return {
-        "$setUnion": [
-            _norm_city("$city"),
-            _norm_city("$sellerCity"),
-            _norm_city("$seller.profile.city"),
-        ]
-    }
+def _canonical_city_expr() -> Dict[str, Any]:
+    """Single normalised canonical seller city ('' when the seller has none)."""
+    return seller_city_expr("$seller")
 
 
 def build_eligibility_pipeline(allowed_cities: List[str], max_pairs: int) -> List[Dict[str, Any]]:
-    """Pipeline returning one document per eligible (productSlug, city) group."""
+    """Pipeline returning one document per eligible (productSlug, city) group.
+
+    Publication rules come from services.publication_eligibility (the central
+    policy) and services.seo_category_events (category-version gate), so this
+    path cannot be weaker than the product detail/list/sitemap paths.
+    """
     return [
-        {"$match": {"status": "active"}},
+        {"$match": {"status": "active", "isActive": True}},
         {"$lookup": {"from": "users", "localField": "sellerId", "foreignField": "_id", "as": "seller"}},
         {"$unwind": "$seller"},  # inner join: listings with no seller document are dropped
         {"$match": {
             "seller.accountStatus": {"$ne": "deleted"},
             "seller.isActive": {"$ne": False},
-            "seller.sellerStatus": {"$nin": ["suspended", "banned"]},
+            "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
         }},
-        {"$lookup": {"from": "products", "localField": "productId", "foreignField": "_id", "as": "product"}},
-        {"$unwind": "$product"},
+        # Central seller policy: GST verified (either representation), not suspended/banned.
+        {"$match": publishable_seller_match("seller")},
+        {"$lookup": {"from": "products", "localField": "productId", "foreignField": "_id", "as": "product_info"}},
+        {"$unwind": "$product_info"},
+        # Central product policy: not deleted/inactive and SEO APPROVED.
+        product_visibility_stage("product_info"),
+        # Category exists and product seoCategoryVersion == category seoVersion (fail closed).
+        *category_version_lookup_stages("product_info"),
+        {"$addFields": {"product": "$product_info"}},
         {"$match": {
-            "product.isActive": {"$ne": False},
             "product.slug": {"$nin": [None, ""]},
         }},
-        {"$addFields": {"cityValues": _city_values_expr()}},
-        {"$unwind": "$cityValues"},
-        {"$match": {"cityValues": {"$in": allowed_cities}}},
+        {"$addFields": {"sellerCity": _canonical_city_expr()}},
+        {"$match": {"sellerCity": {"$in": [normalize_city(c) for c in allowed_cities if normalize_city(c)]}}},
         {"$addFields": {
             "hasValidPrice": {"$anyElementTrue": [{
                 "$map": {
@@ -88,7 +97,7 @@ def build_eligibility_pipeline(allowed_cities: List[str], max_pairs: int) -> Lis
             }]},
         }},
         {"$group": {
-            "_id": {"productSlug": "$product.slug", "city": "$cityValues"},
+            "_id": {"productSlug": "$product.slug", "city": "$sellerCity"},
             "listings": {"$sum": 1},
             "pricedListings": {"$sum": {"$cond": ["$hasValidPrice", 1, 0]}},
             "sellerIds": {"$addToSet": "$sellerId"},

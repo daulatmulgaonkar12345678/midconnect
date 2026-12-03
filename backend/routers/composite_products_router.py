@@ -14,6 +14,8 @@ from bson import ObjectId
 from pydantic import BaseModel, Field
 import logging
 
+from services.seo_refresh_queue import enqueue_for_listing
+
 from models.business_tools import Permission
 from utils.permissions import authenticate_user, resolve_seller_id, require_user_permission
 
@@ -124,6 +126,12 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
             {"compositeProductId": cp_id, "productType": "composite"},
             {"$set": {"stock": stock, "updatedAt": datetime.now(timezone.utc)}}
         )
+        # SEO: composite listing stock is public; enqueue the product behind it.
+        composite_listing = await db.sellerListings.find_one(
+            {"compositeProductId": cp_id, "productType": "composite"}, projection={"_id": 1}
+        )
+        if composite_listing:
+            await enqueue_for_listing(db, composite_listing["_id"], "composite_stock_changed")
         return stock, purchase_price
 
     async def sync_all_composites_for_component(listing_id):
@@ -362,7 +370,7 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
         }
 
         try:
-            await db.sellerListings.insert_one(composite_listing)
+            insert_result = await db.sellerListings.insert_one(composite_listing)
         except Exception as e:
             # If insert fails (e.g., index conflict), clean up
             await db.composite_product_items.delete_many({"compositeProductId": cp_id})
@@ -370,6 +378,7 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
             logger.error(f"Failed to create composite listing: {e}")
             raise HTTPException(status_code=409, detail="Could not create marketplace listing. A listing for this product may already exist.")
 
+        await enqueue_for_listing(db, insert_result.inserted_id, "composite_listing_created")
         await activity_log_service.log(seller_id, str(user["_id"]), "composite_product_created", "composite_products", str(cp_id), product_name)
 
         cp_doc["_id"] = cp_id
@@ -408,6 +417,11 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
             {"compositeProductId": cp_oid, "productType": "composite"},
             {"$set": listing_update}
         )
+        composite_listing = await db.sellerListings.find_one(
+            {"compositeProductId": cp_oid, "productType": "composite"}, projection={"_id": 1}
+        )
+        if composite_listing:
+            await enqueue_for_listing(db, composite_listing["_id"], "composite_listing_updated")
 
         if data.components is not None:
             for comp in data.components:
@@ -449,6 +463,12 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
         if not cp:
             raise HTTPException(status_code=404, detail="Composite product not found")
 
+        # SEO: enqueue before the listing is removed; enqueue reads the listing's productId.
+        pre_delete_listing = await db.sellerListings.find_one(
+            {"compositeProductId": cp_oid, "productType": "composite"}, projection={"_id": 1}
+        )
+        if pre_delete_listing:
+            await enqueue_for_listing(db, pre_delete_listing["_id"], "composite_listing_deleted")
         await db.composite_product_items.delete_many({"compositeProductId": cp_oid})
         await db.sellerListings.delete_many({"compositeProductId": cp_oid, "productType": "composite"})
         await db.composite_products.delete_one({"_id": cp_oid})
@@ -507,6 +527,7 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
 
         try:
             result = await db.sellerListings.insert_one(composite_listing)
+            await enqueue_for_listing(db, result.inserted_id, "composite_listing_created")
             return {"message": "Marketplace listing created", "listingId": str(result.inserted_id)}
         except Exception as e:
             logger.error(f"Failed to create fallback listing: {e}")
@@ -560,6 +581,7 @@ def init_composite_products_router(db, verify_token_func, activity_log_service):
                 {"_id": comp["listingId"]},
                 {"$set": {"stock": new_stock, "updatedAt": now}}
             )
+            await enqueue_for_listing(db, comp["listingId"], "composite_component_sold")
 
             prod = await db.products.find_one({"_id": listing.get("productId")})
             pname = prod["name"] if prod else "Unknown"

@@ -161,6 +161,10 @@ class ListingService:
         result = await self.collection.insert_one(doc)
         doc["_id"] = result.inserted_id
         
+        # Queue SEO for the product behind the new listing. Never fails the create.
+        from services.seo_refresh_queue import enqueue_for_product
+        await enqueue_for_product(self.db, doc.get("productId"), "listing_created")
+        
         logger.info(f"[ListingService] Created listing {result.inserted_id}")
         
         return self._serialize(doc)
@@ -567,6 +571,11 @@ class ListingService:
         
         if result:
             logger.info(f"[ListingService] Updated listing {listing_id}")
+            if "status" in filtered:
+                from services.seo_refresh_queue import enqueue_for_product
+                await enqueue_for_product(
+                    self.db, result.get("productId"), "listing_status_updated"
+                )
         
         return self._serialize(result) if result else None
     
@@ -600,6 +609,12 @@ class ListingService:
             return_document=True
         )
         
+        if result:
+            from services.seo_refresh_queue import enqueue_for_product
+            await enqueue_for_product(
+                self.db, result.get("productId"), "listing_status_toggled"
+            )
+
         return self._serialize(result) if result else None
     
     # ==================== DELETE ====================
@@ -616,10 +631,18 @@ class ListingService:
         if seller_id:
             query["sellerId"] = to_objectid(seller_id, "seller_id")
         
+        existing = await self.collection.find_one(
+            query, projection={"productId": 1}
+        )
         result = await self.collection.delete_one(query)
         
         if result.deleted_count > 0:
             logger.info(f"[ListingService] Deleted listing {listing_id}")
+            if existing:
+                from services.seo_refresh_queue import enqueue_for_product
+                await enqueue_for_product(
+                    self.db, existing.get("productId"), "listing_hard_deleted"
+                )
             return True
         return False
     

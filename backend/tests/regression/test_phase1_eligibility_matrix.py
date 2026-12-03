@@ -35,20 +35,26 @@ def _run(coro):
 
 
 class Harness:
-    """Creates a fresh Motor client per test run and tracks inserted ids for cleanup."""
+    """Creates a fresh, uniquely named database per scenario and tracks inserted ids."""
 
     def __init__(self):
         from motor.motor_asyncio import AsyncIOMotorClient
-        validate_test_target(URL, DB_NAME)
+        self.iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+        validate_test_target(URL, self.iso_name)
         self.client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-        self.db = self.client[DB_NAME]
+        self.db = self.client[self.iso_name]
         self.tag = "P1T-" + uuid.uuid4().hex[:8]
         self.users, self.products, self.listings = [], [], []
 
     def user(self, **fields):
         uid = ObjectId()
+        # Canonical seller location is users.profile.city. Default every seller to CITY;
+        # a test overrides `profile` (or omits it) to model other location states.
+        # Publishable by default under the central policy: GST verified (verified flag),
+        # not suspended/banned. Negative cases override these explicitly.
         doc = {"_id": uid, "role": "seller", "tag": self.tag, "isActive": True,
-               "accountStatus": "active", **fields}
+               "accountStatus": "active", "sellerStatus": "active", "profile": {"city": CITY},
+               "gst": {"verified": True, "status": "verified"}, **fields}
         self.users.append(uid)
         return doc
 
@@ -59,24 +65,50 @@ class Harness:
 
     async def product(self, slug=None, **fields):
         pid = ObjectId()
+        # Publishable by default: SEO APPROVED and a category version stamped to match
+        # the category (seoVersion 1). Negative cases override explicitly.
+        cat = await self.category()
         doc = {"_id": pid, "tag": self.tag, "name": "p", "slug": slug or f"{self.tag}-prod",
-               "isActive": True, **fields}
+               "isActive": True, "seoValidationStatus": "APPROVED",
+               "categoryId": cat, "seoCategoryVersion": 1, **fields}
         await self.db.products.insert_one(doc)
         self.products.append(pid)
         return doc
 
+    async def category(self):
+        """One category per harness with an integer seoVersion of 1."""
+        if not hasattr(self, "_cat"):
+            self._cat = ObjectId()
+            await self.db.categories.insert_one({"_id": self._cat, "name": "c", "seoVersion": 1})
+        return self._cat
+
     async def listing(self, seller_id, product_id, city="pune", tiers=None, **fields):
-        doc = {"_id": ObjectId(), "tag": self.tag, "status": "active", "sellerId": seller_id,
-               "productId": product_id, "city": city, "pricingTiers": tiers or [], **fields}
+        doc = {"_id": ObjectId(), "tag": self.tag, "status": "active", "isActive": True,
+               "sellerId": seller_id, "productId": product_id, "city": city,
+               "pricingTiers": tiers or [], **fields}
         await self.db.sellerListings.insert_one(doc)
         self.listings.append(doc["_id"])
         return doc
 
     async def cleanup(self):
-        await self.db.sellerListings.delete_many({"tag": self.tag})
-        await self.db.products.delete_many({"tag": self.tag})
-        await self.db.users.delete_many({"tag": self.tag})
-        self.client.close()
+        """Drop only this scenario's own database, then close the client."""
+        try:
+            await self.client.drop_database(self.iso_name)
+        finally:
+            self.client.close()
+
+
+def _scenario_for(build, allowed):
+    """Like _scenario, but evaluates the given allowed city list."""
+    async def go():
+        h = Harness()
+        try:
+            await build(h)
+            rows = await fetch_eligible_pairs(h.db, allowed, 1000)
+            return [r for r in rows if r["productSlug"].startswith(h.tag)]
+        finally:
+            await h.cleanup()
+    return _run(go())
 
 
 async def _eval(h: Harness, allowed=None, max_pairs=1000):
@@ -262,6 +294,10 @@ def test_19_group_overflow_fails_loudly():
         h = Harness()
         try:
             await s(h)
+            # Overflow must come from THIS test's three seeded pairs, so first prove they are present.
+            seeded = [r for r in await fetch_eligible_pairs(h.db, [CITY], 1000)
+                      if r["productSlug"].startswith(h.tag)]
+            assert len(seeded) == 3, seeded
             await fetch_eligible_pairs(h.db, [CITY], max_pairs=1)
         finally:
             await h.cleanup()
@@ -270,11 +306,61 @@ def test_19_group_overflow_fails_loudly():
         _run(go())
 
 
-def test_20_listing_level_city_matches_without_seller_profile_city():
-    # Documented difference: the eligibility pipeline matches listing-level `city`,
-    # while the legacy seller-backed path matches only seller.profile.city.
+def test_20_listing_level_city_is_not_seller_location():
+    # Owner decision: listing-level city is NOT the canonical seller location.
+    # A seller with no city at all must not become a pune city page via a listing field.
     async def s(h):
-        sid = await h.insert_user()  # seller.profile.city not set
+        sid = await h.insert_user(profile={"businessName": "No City Co"})
         p = await h.product()
         await h.listing(sid, p["_id"], tiers=GOOD_TIER, city="pune")
-    assert _one(_scenario(s))["cityEligible"]
+    assert _scenario(s) == []
+
+
+def test_21_conflicting_profile_and_top_level_city_profile_wins():
+    # profile.city is canonical; a conflicting top-level city must not add a second city.
+    async def s(h):
+        sid = await h.insert_user(profile={"city": "Pune"}, city="Mumbai")
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER)
+    assert _one(_scenario_for(s, [CITY]))["cityEligible"]
+    assert _scenario_for(s, ["mumbai"]) == []
+
+
+def test_22_legacy_top_level_city_fallback_when_profile_blank():
+    # Backward-compatible fallback: blank/missing profile.city uses top-level city.
+    async def s_missing(h):
+        sid = await h.insert_user(profile={"businessName": "Legacy Co"}, city="  Pune ")
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER)
+
+    async def s_blank(h):
+        sid = await h.insert_user(profile={"city": "   "}, city="PUNE")
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER)
+
+    assert _one(_scenario_for(s_missing, [CITY]))["cityEligible"]
+    assert _one(_scenario_for(s_blank, [CITY]))["cityEligible"]
+
+
+def test_23_missing_city_everywhere_has_no_city_page():
+    # No city is invented: a seller with neither profile.city nor top-level city is not attributed.
+    async def s(h):
+        sid = await h.insert_user(profile={"businessName": "Nowhere Co"})
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER, city="pune", sellerCity="pune")
+    assert _scenario(s) == []
+
+
+def test_24_conflicting_listing_cities_count_seller_once():
+    # One seller whose listings disagree on city: the seller maps to exactly one city
+    # (profile.city), counted once, and never appears in the other listing city.
+    async def s(h):
+        sid = await h.insert_user(profile={"city": "Pune"})
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER, city="mumbai")
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER, city="delhi")
+    rows = _scenario_for(s, [CITY])
+    r = _one(rows)
+    assert r["cityEligible"] and not r["suppliersEligible"]
+    assert _scenario_for(s, ["mumbai"]) == []
+    assert _scenario_for(s, ["delhi"]) == []

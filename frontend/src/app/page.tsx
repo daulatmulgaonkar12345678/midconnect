@@ -132,7 +132,7 @@ export default async function HomePage() {
             <div className="flex justify-between items-center mb-8">
               <div>
                 <h2 className="text-2xl font-bold text-gray-900">Featured Products</h2>
-                <p className="text-gray-500 mt-1">Latest listings from verified sellers</p>
+                <p className="text-gray-500 mt-1">Latest listings from sellers</p>
               </div>
               <Link href="/products" className="text-blue-600 hover:text-blue-700 flex items-center gap-1">
                 View All <ArrowRight className="h-4 w-4" />
@@ -197,7 +197,7 @@ export default async function HomePage() {
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <h2 className="text-2xl font-bold text-gray-900 mb-2">Popular Industrial Products</h2>
             <p className="text-gray-500 mb-6 text-sm">
-              Discover verified suppliers of top industrial products across India.
+              Discover suppliers of top industrial products across India.
             </p>
             <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-3 list-none">
               {popularProducts.map((p) => (
@@ -242,7 +242,7 @@ export default async function HomePage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <h2 className="text-3xl font-bold text-white mb-4">Ready to Start Selling?</h2>
           <p className="text-blue-100 mb-8 max-w-2xl mx-auto">
-            Join thousands of verified sellers on India&apos;s fastest growing B2B marketplace.
+            Join sellers on India&apos;s fastest growing B2B marketplace.
             List your products and reach buyers across India.
           </p>
           <Link

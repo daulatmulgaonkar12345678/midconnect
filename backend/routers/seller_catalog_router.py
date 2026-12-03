@@ -10,6 +10,8 @@ Endpoints:
 """
 
 from fastapi import APIRouter, HTTPException, Query
+from services.publication_eligibility import product_visibility_stage, seller_is_publishable
+from services.seo_category_events import category_version_lookup_stages
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
 from datetime import datetime, timezone
@@ -19,6 +21,27 @@ import re
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/seller-catalog", tags=["Seller Catalog"])
+
+
+def _public_listing_stages(seller_id) -> List[Dict[str, Any]]:
+    """Aggregation stages yielding only publicly eligible listings of one seller.
+
+    Listing must be active (status and isActive), its joined product must pass the
+    centralized product visibility policy (SEO APPROVED, not deleted/deactivated).
+    The seller itself is gated at route level via seller_is_publishable.
+    """
+    return [
+        {"$match": {"sellerId": seller_id, "status": "active", "isActive": True}},
+        {"$lookup": {
+            "from": "products",
+            "localField": "productId",
+            "foreignField": "_id",
+            "as": "product"
+        }},
+        {"$unwind": "$product"},
+        product_visibility_stage("product"),
+        *category_version_lookup_stages("product"),
+    ]
 
 
 def serialize_doc(doc):
@@ -77,8 +100,8 @@ async def get_seller_by_slug(db, slug: str) -> Optional[Dict]:
     })
     
     if seller:
-        # Add accountStatus for compatibility
-        seller["accountStatus"] = seller.get("accountStatus", "active")
+        # Read-only: legacy record returned as stored; the route-level
+        # seller_is_publishable() gate fails closed when GST cannot be proven.
         return seller
     
     # Fallback: try by ObjectId in users
@@ -99,7 +122,6 @@ async def get_seller_by_slug(db, slug: str) -> Optional[Dict]:
             "_id": ObjectId(slug)
         })
         if seller:
-            seller["accountStatus"] = seller.get("accountStatus", "active")
             return seller
     except Exception:
         pass
@@ -123,20 +145,10 @@ async def get_seller_by_slug(db, slug: str) -> Optional[Dict]:
                 )
                 if not has_listing:
                     continue
-                # Backfill the slug and ensure accountStatus for downstream usage
-                try:
-                    update_doc = {"sellerSlug": slug}
-                    if not candidate.get("accountStatus"):
-                        update_doc["accountStatus"] = "active"
-                    await db.users.update_one(
-                        {"_id": candidate["_id"]},
-                        {"$set": update_doc}
-                    )
-                except Exception:
-                    pass
+                # Public GET is read-only: no slug or accountStatus write here.
+                # The route-level seller_is_publishable() gate decides exposure.
                 full = await db.users.find_one({"_id": candidate["_id"]})
                 if full:
-                    full["accountStatus"] = full.get("accountStatus") or "active"
                     return full
     return None
 
@@ -153,9 +165,8 @@ async def calculate_seller_rating(db, seller_id: ObjectId) -> Dict:
         }
     """
     # Get all listings for this seller
-    listings = await db.sellerListings.find(
-        {"sellerId": seller_id, "status": "active"},
-        {"_id": 1}
+    listings = await db.sellerListings.aggregate(
+        _public_listing_stages(seller_id) + [{"$project": {"_id": 1}}]
     ).to_list(1000)
     
     listing_ids = [listing["_id"] for listing in listings]
@@ -217,19 +228,8 @@ async def get_seller_products_by_category(
     """
     # Aggregation pipeline to get products grouped by category
     pipeline = [
-        # Match active listings for this seller
-        {"$match": {
-            "sellerId": seller_id,
-            "status": "active"
-        }},
-        # Lookup product info
-        {"$lookup": {
-            "from": "products",
-            "localField": "productId",
-            "foreignField": "_id",
-            "as": "product"
-        }},
-        {"$unwind": "$product"},
+        # Publicly eligible active listings for this seller
+        *_public_listing_stages(seller_id),
         # Lookup category info
         {"$lookup": {
             "from": "categories",
@@ -283,14 +283,7 @@ async def calculate_category_rating(db, seller_id: ObjectId, category_id: Object
     """Calculate rating for a specific category for this seller."""
     # Get listings in this category
     pipeline = [
-        {"$match": {"sellerId": seller_id, "status": "active"}},
-        {"$lookup": {
-            "from": "products",
-            "localField": "productId",
-            "foreignField": "_id",
-            "as": "product"
-        }},
-        {"$unwind": "$product"},
+        *_public_listing_stages(seller_id),
         {"$match": {"product.categoryId": category_id}},
         {"$project": {"_id": 1}}
     ]
@@ -323,9 +316,16 @@ async def calculate_category_rating(db, seller_id: ObjectId, category_id: Object
 
 
 def init_seller_catalog_routes(app_db):
-    """Initialize routes with database reference."""
+    """Initialize routes with database reference.
+
+    Builds a fresh APIRouter per call. The handlers close over this call's
+    ``db``; registering them on the shared module-level ``router`` instead
+    accumulated duplicate routes on every call, so later apps kept serving
+    handlers bound to an earlier, closed event loop.
+    """
     db = app_db
-    
+    router = APIRouter(prefix="/seller-catalog", tags=["Seller Catalog"])
+
     @router.get("/{slug}")
     async def get_seller_catalog(
         slug: str,
@@ -348,6 +348,9 @@ def init_seller_catalog_routes(app_db):
             raise HTTPException(status_code=404, detail="Seller not found")
         
         seller_id = seller["_id"]
+        
+        if not seller_is_publishable(seller):
+            raise HTTPException(status_code=404, detail="Seller not found")
         
         # Get seller rating
         rating_data = await calculate_seller_rating(db, seller_id)
@@ -426,6 +429,9 @@ def init_seller_catalog_routes(app_db):
         
         seller_id = seller["_id"]
         
+        if not seller_is_publishable(seller):
+            raise HTTPException(status_code=404, detail="Seller not found")
+        
         # Get category
         category = await db.categories.find_one({"slug": category_slug})
         
@@ -443,14 +449,7 @@ def init_seller_catalog_routes(app_db):
         
         # Get products
         pipeline = [
-            {"$match": {"sellerId": seller_id, "status": "active"}},
-            {"$lookup": {
-                "from": "products",
-                "localField": "productId",
-                "foreignField": "_id",
-                "as": "product"
-            }},
-            {"$unwind": "$product"},
+            *_public_listing_stages(seller_id),
             {"$match": {"product.categoryId": category_id}},
             {"$addFields": {"randomSort": {"$rand": {}}}},
             {"$sort": {"randomSort": 1}},
@@ -475,14 +474,7 @@ def init_seller_catalog_routes(app_db):
         
         # Get total count
         count_pipeline = [
-            {"$match": {"sellerId": seller_id, "status": "active"}},
-            {"$lookup": {
-                "from": "products",
-                "localField": "productId",
-                "foreignField": "_id",
-                "as": "product"
-            }},
-            {"$unwind": "$product"},
+            *_public_listing_stages(seller_id),
             {"$match": {"product.categoryId": category_id}},
             {"$count": "total"}
         ]
@@ -530,7 +522,7 @@ def init_seller_catalog_routes(app_db):
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid seller ID")
         
-        if not seller:
+        if not seller or not seller_is_publishable(seller):
             raise HTTPException(status_code=404, detail="Seller not found")
         
         seller_slug = seller.get("sellerSlug")
@@ -543,31 +535,14 @@ def init_seller_catalog_routes(app_db):
                 "redirectUrl": f"/seller/{seller_slug}"
             }
         
-        # If no slug, generate one
+        # No slug: a public GET must not persist one. Report the derived slug
+        # without writing it (the slug is persisted by the authenticated seller flow).
         profile = seller.get("profile", {})
         business_name = profile.get("businessName", "")
         
         if business_name:
             from server import generate_seller_slug
             new_slug = generate_seller_slug(business_name)
-            
-            # Check uniqueness
-            existing = await db.users.find_one({"sellerSlug": new_slug})
-            if existing:
-                counter = 2
-                while True:
-                    test_slug = f"{new_slug}-{counter}"
-                    exists = await db.users.find_one({"sellerSlug": test_slug})
-                    if not exists:
-                        new_slug = test_slug
-                        break
-                    counter += 1
-            
-            # Update seller with new slug
-            await db.users.update_one(
-                {"_id": seller["_id"]},
-                {"$set": {"sellerSlug": new_slug}}
-            )
             
             return {
                 "redirect": True,

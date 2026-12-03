@@ -5,7 +5,7 @@ This script MUST run before the application starts.
 It performs comprehensive validation and FAILS FAST if any issues are found.
 
 BLOCKING CONDITIONS (app will NOT start):
-1. Legacy fields exist in seller_listings
+1. Legacy fields exist in sellerListings
 2. Canonical fields are not ObjectId type
 3. Schema validator is not active
 4. Required indexes are missing
@@ -74,14 +74,14 @@ class DeploymentGuardError(Exception):
 
 def check_legacy_fields(db) -> Tuple[bool, List[str]]:
     """
-    Check for any legacy fields in seller_listings.
+    Check for any legacy fields in sellerListings.
     
     Returns: (passed, list of errors)
     """
     errors = []
     
     for field in FORBIDDEN_FIELDS:
-        count = db.seller_listings.count_documents({field: {"$exists": True}})
+        count = db.sellerListings.count_documents({field: {"$exists": True}})
         if count > 0:
             errors.append(f"LEGACY FIELD '{field}' found in {count} documents")
     
@@ -96,7 +96,7 @@ def check_objectid_types(db) -> Tuple[bool, List[str]]:
     """
     errors = []
     
-    for doc in db.seller_listings.find():
+    for doc in db.sellerListings.find():
         doc_id = str(doc['_id'])
         
         for field in REQUIRED_OBJECTID_FIELDS:
@@ -120,11 +120,11 @@ def check_schema_validator(db) -> Tuple[bool, List[str]]:
     errors = []
     
     try:
-        coll_info = db.command({"listCollections": 1, "filter": {"name": "seller_listings"}})
+        coll_info = db.command({"listCollections": 1, "filter": {"name": "sellerListings"}})
         collections = coll_info.get("cursor", {}).get("firstBatch", [])
         
         if not collections:
-            errors.append("Collection 'seller_listings' not found")
+            errors.append("Collection 'sellerListings' not found")
             return False, errors
         
         coll = collections[0]
@@ -157,7 +157,7 @@ def check_required_indexes(db) -> Tuple[bool, List[str]]:
     errors = []
     
     try:
-        existing_indexes = {idx['name']: idx for idx in db.seller_listings.list_indexes()}
+        existing_indexes = {idx['name']: idx for idx in db.sellerListings.list_indexes()}
         
         required_indexes = [
             "sellerId_1",
@@ -196,13 +196,13 @@ def check_referential_integrity(db) -> Tuple[bool, List[str]]:
     errors = []
     
     # Check sellerId -> users
-    for doc in db.seller_listings.find({"sellerId": {"$exists": True, "$type": "objectId"}}):
+    for doc in db.sellerListings.find({"sellerId": {"$exists": True, "$type": "objectId"}}):
         seller = db.users.find_one({"_id": doc["sellerId"]})
         if not seller:
             errors.append(f"Doc {doc['_id']}: sellerId {doc['sellerId']} not found in users")
     
     # Check productId -> products
-    for doc in db.seller_listings.find({"productId": {"$exists": True, "$type": "objectId"}}):
+    for doc in db.sellerListings.find({"productId": {"$exists": True, "$type": "objectId"}}):
         product = db.products.find_one({"_id": doc["productId"]})
         if not product:
             errors.append(f"Doc {doc['_id']}: productId {doc['productId']} not found in products")

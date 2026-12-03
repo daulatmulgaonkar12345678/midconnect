@@ -297,9 +297,15 @@ def catalog_client():
     ],
 )
 def test_seller_catalog_returns_actual_boolean(catalog_client, gst_fields, expected):
-    _CATALOG_SELLER["doc"] = {"_id": ObjectId(), "companyName": "A", **gst_fields}
+    # Public catalog enforces publication policy: only GST-verified sellers are
+    # public (200, gstVerified True). Any other seller returns the same 404 as a
+    # missing seller, so no private seller data is exposed.
+    _CATALOG_SELLER["doc"] = {"_id": ObjectId(), "companyName": "A", "sellerStatus": "active", **gst_fields}
     resp = catalog_client.get("/api/seller-catalog/some-slug")
-    assert resp.status_code == 200, resp.text
-    value = resp.json()["seller"]["gstVerified"]
-    assert value is expected
-    assert type(value) is bool
+    if expected:
+        assert resp.status_code == 200, resp.text
+        value = resp.json()["seller"]["gstVerified"]
+        assert value is True
+        assert type(value) is bool
+    else:
+        assert resp.status_code == 404, resp.text

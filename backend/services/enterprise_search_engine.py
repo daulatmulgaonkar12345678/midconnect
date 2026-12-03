@@ -181,8 +181,9 @@ class EnterpriseSearchEngine:
         # Get matching products
         skip = (page - 1) * limit
         
+        from services.publication_eligibility import public_product_query
         products = await self.db.products.find(
-            base_query,
+            await public_product_query(self.db, base_query),
             {
                 "_id": 1,
                 "name": 1,
@@ -213,25 +214,11 @@ class EnterpriseSearchEngine:
         # Paginate
         paginated = scored_products[skip:skip + limit]
         
-        # Get seller counts for top results
+        # Seller counts and min prices come from eligible listings only.
+        stats = await self._eligible_listing_stats([p["_id"] for p in paginated])
         results = []
         for product in paginated:
-            seller_count = await self.db.sellerListings.count_documents({
-                "productId": product["_id"],
-                "status": "active"
-            })
-            
-            # Get min price
-            min_price = None
-            listing = await self.db.sellerListings.find_one(
-                {"productId": product["_id"], "status": "active"},
-                {"pricingTiers": 1}
-            )
-            if listing and listing.get("pricingTiers"):
-                prices = [t.get("pricePerUnit") or t.get("price") for t in listing["pricingTiers"]]
-                prices = [p for p in prices if p]
-                if prices:
-                    min_price = min(prices)
+            seller_count, min_price = stats.get(product["_id"], (0, None))
             
             results.append({
                 "_id": str(product["_id"]),
@@ -255,6 +242,39 @@ class EnterpriseSearchEngine:
             "query": query,
             "tokens": tokens
         }
+    
+    async def _eligible_listing_stats(self, product_ids) -> Dict[Any, tuple]:
+        """Return {productId: (eligibleSellerCount, minPrice)} for the given products.
+
+        Only active listings whose seller passes the central publication rule
+        (publishable_seller_match) are counted. Products with no eligible
+        listing are absent from the result.
+        """
+        from services.publication_eligibility import publishable_seller_match
+        ids = [pid for pid in product_ids if pid is not None]
+        if not ids:
+            return {}
+        rows = await self.db.sellerListings.aggregate([
+            {"$match": {"productId": {"$in": ids}, "status": "active", "isActive": True}},
+            {"$lookup": {"from": "users", "localField": "sellerId", "foreignField": "_id", "as": "seller"}},
+            {"$unwind": "$seller"},
+            {"$match": publishable_seller_match("seller")},
+            {"$group": {
+                "_id": "$productId",
+                "sellers": {"$addToSet": "$sellerId"},
+                "tiers": {"$push": "$pricingTiers"},
+            }},
+        ]).to_list(None)
+        stats: Dict[Any, tuple] = {}
+        for row in rows:
+            prices = []
+            for tiers in row.get("tiers") or []:
+                for t in tiers or []:
+                    p = t.get("pricePerUnit") or t.get("price")
+                    if p:
+                        prices.append(p)
+            stats[row["_id"]] = (len(row.get("sellers") or []), min(prices) if prices else None)
+        return stats
     
     def _calculate_relevance_score(
         self, 
@@ -315,6 +335,7 @@ class EnterpriseSearchEngine:
         page: int
     ) -> Dict[str, Any]:
         """Get all products when no search query."""
+        from services.publication_eligibility import public_product_query
         query = {"isActive": {"$ne": False}}
         
         if category_id:
@@ -322,6 +343,7 @@ class EnterpriseSearchEngine:
                 query["categoryId"] = ObjectId(category_id)
             except:
                 pass
+        query = await public_product_query(self.db, query)
         
         skip = (page - 1) * limit
         
@@ -332,12 +354,10 @@ class EnterpriseSearchEngine:
         
         total = await self.db.products.count_documents(query)
         
+        stats = await self._eligible_listing_stats([p["_id"] for p in products])
         results = []
         for p in products:
-            seller_count = await self.db.sellerListings.count_documents({
-                "productId": p["_id"],
-                "status": "active"
-            })
+            seller_count, _min_price = stats.get(p["_id"], (0, None))
             results.append({
                 "_id": str(p["_id"]),
                 "name": p.get("name"),

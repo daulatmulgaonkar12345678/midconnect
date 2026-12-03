@@ -22,6 +22,7 @@ import logging
 
 from services.ranking_service import enterprise_ranker
 from config.ranking_config import ranking_config
+from services.publication_eligibility import GST_VERIFIED, seller_gst_is_verified
 
 logger = logging.getLogger("enterprise_products")
 
@@ -144,6 +145,7 @@ def create_enterprise_product_router(db):
             }},
             {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
             {"$addFields": {
+                # Central policy: GST verified AND not suspended/banned (fail closed).
                 "sellerEligible": {"$and": [
                     {"$ne": [{"$ifNull": ["$seller", None]}, None]},
                     {"$ne": ["$seller.accountStatus", "deleted"]},
@@ -152,14 +154,28 @@ def create_enterprise_product_router(db):
                         {"$ifNull": ["$seller.sellerStatus", None]},
                         ["suspended", "banned"]
                     ]}},
+                    {"$or": [
+                        {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
+                        {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, GST_VERIFIED]},
+                    ]},
+                    {"$not": {"$in": [{"$ifNull": ["$seller.status", None]}, ["suspended", "banned"]]}},
+                    {"$ne": [{"$ifNull": ["$seller.isBanned", False]}, True]},
+                    {"$ne": [{"$ifNull": ["$seller.isSuspended", False]}, True]},
                 ]},
                 "sellerVerified": {"$and": [
                     {"$ne": [{"$ifNull": ["$seller", None]}, None]},
-                    {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
+                    {"$or": [
+                        {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
+                        {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, GST_VERIFIED]},
+                    ]},
                 ]},
             }},
             {"$facet": {
                 "totalCount": [{"$count": "count"}],
+                "eligibleListingCount": [
+                    {"$match": {"sellerEligible": True}},
+                    {"$count": "count"},
+                ],
                 "uniqueSellers": [
                     {"$match": {"sellerEligible": True}},
                     {"$group": {"_id": "$sellerId"}},
@@ -232,7 +248,10 @@ def create_enterprise_product_router(db):
                         "$legacySellerData.businessName",
                         "Seller"
                     ]},
-                    "gstVerified": {"$eq": [{"$ifNull": ["$sellerData.gst.verified", False]}, True]},
+                    "gstVerified": {"$or": [
+                        {"$eq": [{"$ifNull": ["$sellerData.gst.verified", False]}, True]},
+                        {"$eq": [{"$ifNull": ["$sellerData.gst.status", None]}, GST_VERIFIED]},
+                    ]},
                     "city": {"$ifNull": ["$sellerData.profile.city", "$legacySellerData.city"]},
                     "state": {"$ifNull": ["$sellerData.profile.state", "$legacySellerData.state"]},
                     "badgeType": {"$ifNull": ["$sellerData.badgeType", "$legacySellerData.badgeType", "none"]},
@@ -249,12 +268,13 @@ def create_enterprise_product_router(db):
         summary_result, listings = await asyncio.gather(summary_task, listings_task)
         
         if not summary_result:
-            summary_result = [{"totalCount": [], "uniqueSellers": [], "verifiedSellers": [], "minPrice": [], "variantCount": [], "facets": []}]
+            summary_result = [{"totalCount": [], "eligibleListingCount": [], "uniqueSellers": [], "verifiedSellers": [], "minPrice": [], "variantCount": [], "facets": []}]
         
         agg_result = summary_result[0]
         
         # Extract values
         total_count = agg_result["totalCount"][0]["count"] if agg_result["totalCount"] else 0
+        eligible_listing_count = agg_result["eligibleListingCount"][0]["count"] if agg_result.get("eligibleListingCount") else 0
         unique_seller_count = agg_result["uniqueSellers"][0]["count"] if agg_result["uniqueSellers"] else 0
         verified_seller_count = agg_result["verifiedSellers"][0]["count"] if agg_result["verifiedSellers"] else 0
         min_price = agg_result["minPrice"][0]["min"] if agg_result["minPrice"] else None
@@ -351,7 +371,8 @@ def create_enterprise_product_router(db):
             "summary": {
                 "sellerCount": unique_seller_count,  # F1: DISTINCT ELIGIBLE sellers (approved Phase 1 rules), not listings
                 "verifiedSellerCount": verified_seller_count,  # F1: eligible sellers with users.gst.verified == True
-                "listingCount": total_count,  # Total active listings
+                "listingCount": eligible_listing_count,  # F: ELIGIBLE active listings (public)
+                "totalActiveListingCount": total_count,  # All active listings (internal context)
                 "minPrice": min_price,
                 "variantCount": variant_count,
                 "totalPages": (total_count + limit - 1) // limit if total_count > 0 else 1
@@ -561,7 +582,7 @@ def create_enterprise_product_router(db):
                     "state": profile.get("state"),
                     "badgeType": s.get("badgeType", "none"),
                     "sellerSlug": s.get("sellerSlug"),
-                    "gstVerified": (s.get("gst") or {}).get("verified") is True
+                    "gstVerified": seller_gst_is_verified(s)
                 }
                 found_ids.add(s["_id"])
             

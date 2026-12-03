@@ -113,17 +113,26 @@ def seeded(base_url):
     legacy_slug = f"{tag}-motor-old-name-supplier-india"
     legacy_id = str(ObjectId())
     product_oid = ObjectId()
+    category_oid = ObjectId()
 
     docs = [
+        {
+            "_id": category_oid,
+            "tag": tag,
+            "name": "Motors",
+            "seoVersion": 1,
+        },
         {
             "_id": product_oid,
             "tag": tag,
             "name": "Industrial Electric Motor 5HP",
             "slug": canonical,
             "isActive": True,
+            "seoValidationStatus": "APPROVED",
             "legacySlugs": [legacy_slug],
             "legacyIds": [legacy_id],
-            "categoryId": None,
+            "categoryId": category_oid,
+            "seoCategoryVersion": 1,
         },
         {
             "_id": ObjectId(),
@@ -143,11 +152,19 @@ def seeded(base_url):
         "pricingTiers": [{"minQty": 1, "pricePerUnit": 5000}],
     }
 
+    seller_id = ObjectId()
+    listing["sellerId"] = seller_id
+    seller_doc = {"_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+                  "sellerStatus": "active",
+                  "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
+
     async def seed():
         from motor.motor_asyncio import AsyncIOMotorClient
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
-            await c[DB_NAME].products.insert_many(docs)
+            await c[DB_NAME].users.insert_one(seller_doc)
+            await c[DB_NAME].categories.insert_one(docs[0])
+            await c[DB_NAME].products.insert_many(docs[1:])
             await c[DB_NAME].sellerListings.insert_one(listing)
         finally:
             c.close()
@@ -156,8 +173,10 @@ def seeded(base_url):
         from motor.motor_asyncio import AsyncIOMotorClient
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
+            await c[DB_NAME].categories.delete_many({"tag": tag})
             await c[DB_NAME].products.delete_many({"tag": tag})
             await c[DB_NAME].sellerListings.delete_many({"tag": tag})
+            await c[DB_NAME].users.delete_many({"tag": tag})
         finally:
             c.close()
 

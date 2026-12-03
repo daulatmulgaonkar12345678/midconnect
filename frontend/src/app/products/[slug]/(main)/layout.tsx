@@ -19,9 +19,8 @@ const ORGANIZATION_SCHEMA = {
   '@type': 'Organization',
   name: 'UdyogConnect',
   url: SITE_URL,
-  logo: `${SITE_URL}/logo.png`,
   description:
-    "India's trusted B2B marketplace for industrial products. Connect with verified manufacturers, dealers, and distributors.",
+    "India's trusted B2B marketplace for industrial products. Connect with manufacturers, dealers, and distributors.",
   address: {
     '@type': 'PostalAddress',
     streetAddress: 'D2, Kedareshwar Park, Gujarwadi, Katraj',
@@ -71,6 +70,9 @@ export async function generateMetadata({
     },
     alternates: { canonical: canonicalUrl },
     robots: {
+      // Index only a product the backend returned as publicly visible (payload
+      // present). Robots metadata is a hint, not authorization: the backend gate is
+      // the real control.
       index: true,
       follow: true,
       googleBot: {
@@ -88,8 +90,9 @@ function getDefaultMetadata(): Metadata {
   return {
     title: "Product | UdyogConnect - India's Industrial Marketplace",
     description:
-      'Find verified suppliers of industrial products. Compare prices, MOQ and contact manufacturers directly on UdyogConnect.',
-    robots: { index: true, follow: true },
+      'Find suppliers of industrial products. Compare prices, MOQ and contact sellers directly on UdyogConnect.',
+    // No product payload: unknown or unavailable. Never index an unverified page.
+    robots: { index: false, follow: true },
   };
 }
 

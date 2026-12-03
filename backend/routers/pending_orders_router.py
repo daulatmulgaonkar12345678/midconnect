@@ -8,6 +8,7 @@ from typing import Optional, List
 from datetime import datetime, timezone
 from bson import ObjectId
 from pydantic import BaseModel
+from services.seo_refresh_queue import enqueue_for_listing
 import logging
 import urllib.parse
 import secrets
@@ -284,6 +285,7 @@ def init_pending_orders_router(db, verify_token_func, serialize_doc):
                 {"_id": order.get("listingId")},
                 {"$set": {"stock": new_stock, "updatedAt": now}}
             )
+            await enqueue_for_listing(db, order.get("listingId"), "listing_stock_changed")
             prod = await db.products.find_one({"_id": listing.get("productId")})
             await db.inventory_logs.insert_one({
                 "sellerId": ObjectId(order_seller_id),

@@ -45,6 +45,9 @@ from phase1_db_guard import validate_test_target
 
 URL = os.getenv("PHASE1_TEST_MONGO_URL")
 DB_NAME = os.getenv("PHASE1_TEST_DB_NAME")
+# The configured shared name is kept only to derive per-test isolated names.
+# Tests never connect to it: DB_NAME is rebound per test by iso_db_name.
+_ORIGINAL_DB_NAME = DB_NAME
 
 
 
@@ -81,63 +84,74 @@ def _free_port() -> int:
     return port
 
 
-@pytest.fixture(scope="module")
-def base_url():
-    """Boot server.py as a uvicorn subprocess on the disposable DB."""
-    validate_test_target(URL, DB_NAME)
-    port = _free_port()
-    env = dict(os.environ)
-    env["MONGO_URL"] = URL
-    env["DB_NAME"] = DB_NAME
-    env["ENVIRONMENT"] = "test"
-    err_path = os.path.join(os.environ.get("TEMP", "."), "midconnect-b6-uvicorn.err.log")
-    with open(err_path, "w", encoding="utf-8") as err_file:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "server:app", "--host", "127.0.0.1",
-             "--port", str(port), "--log-level", "warning"],
-            cwd=_BACKEND, env=env, stdout=subprocess.DEVNULL, stderr=err_file,
-        )
-        base = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 45
-        last_error = None
-        try:
-            import requests
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"uvicorn exited early with code {proc.returncode}; "
-                        f"see {err_path}"
-                    )
-                try:
-                    r = requests.get(f"{base}/api/health", timeout=2)
-                    if r.status_code == 200:
-                        last_error = None
-                        break
-                except requests.RequestException as exc:
-                    last_error = exc
-                time.sleep(0.5)
-            if last_error is not None:
-                raise RuntimeError(
-                    f"uvicorn did not become healthy within 45s: {last_error}; "
-                    f"see {err_path}"
-                )
-            yield base
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=10)
+def _load_app(mongo_url: str, db_name: str):
+    """Import a fresh copy of server.py bound to the given Mongo target.
+    Same pattern as test_seller_stats_f1.py (in-process, no subprocess)."""
+    os.environ["MONGO_URL"] = mongo_url
+    os.environ["DB_NAME"] = db_name
+    os.environ.setdefault("ENVIRONMENT", "test")
+    for name in [m for m in sys.modules if m == "server" or m.startswith("server.")]:
+        del sys.modules[name]
+    import server  # noqa: WPS433 - deliberate import after env is set
+    return server
+
+
+@pytest.fixture
+def base_url(iso_db_name):
+    """In-process FastAPI TestClient on this test's isolated database.
+    Replaces the former uvicorn subprocess + 45s /api/health wait, which
+    timed out because server.py import alone takes ~61s. The fixture keeps its
+    name so existing tests are unchanged. Startup/lifespan runs via the
+    context manager, as in the other regression TestClient fixtures."""
+    validate_test_target(URL, iso_db_name)
+    saved = {k: os.environ.get(k) for k in ("MONGO_URL", "DB_NAME", "ENVIRONMENT")}
+    server = _load_app(URL, iso_db_name)
+    from fastapi.testclient import TestClient
+    try:
+        with TestClient(server.app, raise_server_exceptions=False) as client:
+            yield client
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def _run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def iso_db_name(request):
+    """Unique disposable database per test. Rebinds the module DB_NAME so every
+    DB-backed test body targets only its own database, then drops that whole
+    database in teardown (never the shared DB_NAME, its collections or indexes)."""
+    global DB_NAME
+    if not (URL and _ORIGINAL_DB_NAME):
+        yield None
+        return
+    iso = _ORIGINAL_DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso)
+    DB_NAME = iso
+    try:
+        yield iso
+    finally:
+        DB_NAME = _ORIGINAL_DB_NAME
+        from motor.motor_asyncio import AsyncIOMotorClient
+        c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+        try:
+            async def _drop():
+                await c.drop_database(iso)
+            _run(_drop())
+        finally:
+            c.close()
+
+
 @pytest.fixture
 def seeded(base_url):
-    """One category with a slug, one without (slug=None, like production today)."""
+    """One category with a slug, one without (slug=None, like production today).
+    Lives in this test's isolated database; dropped with it by iso_db_name."""
     tag = "b6cat-" + uuid.uuid4().hex[:8]
     slug = f"{tag}-safety-products"
     legacy_slug = f"{tag}-safety-gear-old"
@@ -171,26 +185,15 @@ def seeded(base_url):
         finally:
             c.close()
 
-    async def cleanup():
-        from motor.motor_asyncio import AsyncIOMotorClient
-        c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-        try:
-            await c[DB_NAME].categories.delete_many({"tag": tag})
-        finally:
-            c.close()
-
     _run(seed())
-    try:
-        yield {
-            "tag": tag,
-            "slug": slug,
-            "legacy_slug": legacy_slug,
-            "legacy_id": legacy_id,
-            "null_oid": str(oid_null),
-            "null_name": f"Cleaning products {tag}",
-        }
-    finally:
-        _run(cleanup())
+    yield {
+        "tag": tag,
+        "slug": slug,
+        "legacy_slug": legacy_slug,
+        "legacy_id": legacy_id,
+        "null_oid": str(oid_null),
+        "null_name": f"Cleaning products {tag}",
+    }
 
 
 # ------------------- service level: deterministic resolver -------------------
@@ -320,11 +323,10 @@ def test_category_invalid_tokeny_slugs_resolve_to_none(seeded):
 
 @_DB_REQUIRED
 def test_resolve_endpoint_contract(base_url, seeded):
-    import requests
-    base = base_url
+    client = base_url
 
     # Canonical slug: 200, redirect not needed.
-    r = requests.get(f"{base}/api/enterprise/resolve/category/{seeded['slug']}", timeout=30)
+    r = client.get(f"/api/enterprise/resolve/category/{seeded['slug']}")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["category"]["slug"] == seeded["slug"]
@@ -332,7 +334,7 @@ def test_resolve_endpoint_contract(base_url, seeded):
     assert body["redirect"]["canonicalUrl"].endswith(f"/categories/{seeded['slug']}")
 
     # ObjectId of a slug-bearing category: redirect needed with a concrete slug.
-    r2 = requests.get(f"{base}/api/enterprise/resolve/category/{seeded['legacy_id']}", timeout=30)
+    r2 = client.get(f"/api/enterprise/resolve/category/{seeded['legacy_id']}")
     assert r2.status_code == 200, r2.text
     b2 = r2.json()
     assert b2["redirect"]["needed"] is True
@@ -340,7 +342,7 @@ def test_resolve_endpoint_contract(base_url, seeded):
 
     # ObjectId of a NULL-slug category: resolved, but redirect must NOT be
     # advertised with a null target (Batch 6 bug fix, revision 3 safety).
-    r3 = requests.get(f"{base}/api/enterprise/resolve/category/{seeded['null_oid']}", timeout=30)
+    r3 = client.get(f"/api/enterprise/resolve/category/{seeded['null_oid']}")
     assert r3.status_code == 200, r3.text
     b3 = r3.json()
     assert b3["category"]["_id"] == seeded["null_oid"]
@@ -350,7 +352,7 @@ def test_resolve_endpoint_contract(base_url, seeded):
     assert b3["redirect"]["canonicalUrl"] is None
 
     # Invalid slug: deterministic 404 (previously an unrelated category).
-    r4 = requests.get(f"{base}/api/enterprise/resolve/category/xyzzy-plugh-zorkmidconnect-42", timeout=30)
+    r4 = client.get("/api/enterprise/resolve/category/xyzzy-plugh-zorkmidconnect-42")
     assert r4.status_code == 404
 
 
@@ -446,9 +448,13 @@ def test_admin_rename_preserves_old_slug_as_legacy_mapping():
 
     # The old canonical slug is preserved (never destroyed) ...
     assert re.search(
-        r'rename_update\["\$addToSet"\] = \{"legacySlugs": renamed_from_slug\}',
+        r'rename_add_to_set = \{"legacySlugs": renamed_from_slug\}',
         src,
     ), "rename must add the old slug to legacySlugs, composed into the atomic update"
+    assert re.search(
+        r'apply_category_change\(db, ObjectId\(category_id\), change, rename_add_to_set\)',
+        src,
+    ), "the legacy mapping must be passed into the single guarded category update"
 
     # ... and the canonical slug moves to the new name-derived slug (with the
     # collision probe excluding the renamed category itself — correction 2).
@@ -471,13 +477,13 @@ def test_admin_rename_preserves_old_slug_as_legacy_mapping():
     patch_start = src.index("async def admin_update_category")
     patch_block = src[patch_start:src.index("# ============== SECURE IMAGE UPLOAD ENDPOINTS", patch_start)]
     assert re.search(
-        r'rename_update\["\$addToSet"\] = \{"legacySlugs": renamed_from_slug\}',
+        r'rename_add_to_set = \{"legacySlugs": renamed_from_slug\}',
         patch_block,
-    ), "the legacy mapping must be composed into the same update document as $set"
+    ), "the legacy mapping must be composed into the same update as $set"
     assert re.search(
-        r'await db\.categories\.update_one\(\{"_id": ObjectId\(category_id\)\}, rename_update\)',
+        r'apply_category_change\(db, ObjectId\(category_id\), change, rename_add_to_set\)',
         patch_block,
-    ), "one atomic update_one must carry the whole rename"
+    ), "one guarded update must carry the whole rename"
     assert patch_block.count("db.categories.update_one") == 1, (
         "a separate legacySlugs update may not remain (correction 5: atomic rename)"
     )

@@ -6,9 +6,11 @@ Runs against PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME. Skips when unset.
 Verifies the three distinct seller-count surfaces after the F1 fix, on one
 seeded product with deliberately mixed seller health:
 
-- listingCount        = ALL active listings (6), even ones whose seller is
-                        banned / deleted / deactivated or missing entirely;
-- sellerCount         = DISTINCT ELIGIBLE sellers (2) under the approved
+- listingCount        = ELIGIBLE active listings (2) — the public number; listings
+                        whose seller is banned / deleted / deactivated / unverified /
+                        missing are excluded;
+- totalActiveListingCount = ALL active listings (7), internal context only;
+- sellerCount         = DISTINCT ELIGIBLE sellers (1) under the approved
                         Phase 1 rules — the authoritative supplier count;
 - verifiedSellerCount = eligible sellers with users.gst.verified (1).
 
@@ -55,8 +57,30 @@ def _load_app(mongo_url: str, db_name: str):
 
 @pytest.fixture(scope="module")
 def app_module():
-    validate_test_target(URL, DB_NAME)
-    return _load_app(URL, DB_NAME)
+    """Start the app against a dedicated isolated database; restore env afterwards."""
+    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso_name)
+    saved = {k: os.environ.get(k) for k in ("MONGO_URL", "DB_NAME", "ENVIRONMENT")}
+    try:
+        yield _load_app(URL, iso_name)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        _drop_module_db(iso_name)
+
+
+def _drop_module_db(iso_name):
+    """Drop only the module's isolated database (never the shared DB_NAME)."""
+    from pymongo import MongoClient
+
+    client = MongoClient(URL, serverSelectionTimeoutMS=5000)
+    try:
+        client.drop_database(iso_name)
+    finally:
+        client.close()
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +96,7 @@ class Seed:
         self.tag = "f1-" + uuid.uuid4().hex[:8]
         self.slug = f"{self.tag}-widget"
         self.product_id = ObjectId()
+        self.category_id = ObjectId()
         self.seller_ok_verified = ObjectId()   # eligible + gst.verified (2 listings)
         self.seller_ok_plain = ObjectId()      # eligible, not verified (1 listing)
         self.seller_banned = ObjectId()        # excluded by sellerStatus
@@ -103,8 +128,14 @@ class Seed:
         ]
 
     def product_doc(self):
+        # SEO-approved: a publicly visible product must be APPROVED (publication policy).
+        # Category version gate: stamped with the version of the category it belongs to.
         return {"_id": self.product_id, "tag": self.tag, "name": "F1 Widget",
-                "slug": self.slug, "isActive": True}
+                "slug": self.slug, "isActive": True, "seoValidationStatus": "APPROVED",
+                "categoryId": self.category_id, "seoCategoryVersion": 1}
+
+    def category_doc(self):
+        return {"_id": self.category_id, "tag": self.tag, "name": "F1 Category", "seoVersion": 1}
 
     def listing_docs(self):
         def listing(seller_id, listing_is_active=True):
@@ -124,21 +155,33 @@ class Seed:
 
     @property
     def expected(self):
-        # 7 active listings; 2 distinct eligible sellers; 1 of them verified.
-        return {"listingCount": 7, "sellerCount": 2, "verifiedSellerCount": 1}
+        # 7 active listings; 1 distinct eligible seller (GST-verified, not banned/deleted/
+        # inactive). The unverified seller is NOT eligible: only GST-verified sellers may
+        # supply public products (publication policy).
+        return {
+            # Public eligible active listings: the 2 listings of the GST-verified,
+            # live seller only. The unverified seller's 1 listing is NOT public
+            # (publication rule: GST-verified sellers only).
+            "listingCount": 2,
+            "totalActiveListingCount": 7,  # all active listings (internal)
+            "sellerCount": 1,
+            "verifiedSellerCount": 1,
+        }
 
 
 @pytest.fixture
 def seeded(app_module, shared_client):
     seed = Seed()
     client = shared_client
+    db_name = app_module.DB_NAME  # the module-owned isolated database
 
     async def insert():
         from motor.motor_asyncio import AsyncIOMotorClient
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
-            db = c[DB_NAME]
+            db = c[db_name]
             await db.users.insert_many(seed.user_docs())
+            await db.categories.insert_one(seed.category_doc())
             await db.products.insert_one(seed.product_doc())
             await db.sellerListings.insert_many(seed.listing_docs())
         finally:
@@ -148,7 +191,7 @@ def seeded(app_module, shared_client):
         from motor.motor_asyncio import AsyncIOMotorClient
         c = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
         try:
-            db = c[DB_NAME]
+            db = c[db_name]
             await db.users.delete_many({"tag": seed.tag})
             await db.products.delete_many({"tag": seed.tag})
             await db.sellerListings.delete_many({"tag": seed.tag})
@@ -167,23 +210,32 @@ def test_service_counts_are_distinct_and_authoritative():
     from motor.motor_asyncio import AsyncIOMotorClient
     from services.seller_stats_service import fetch_product_seller_stats
 
-    validate_test_target(URL, DB_NAME)
+    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso_name)
 
     async def scenario():
         seed = Seed()
-        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+        client = None
         try:
-            db = client[DB_NAME]
+            client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+            db = client[iso_name]
             await db.users.insert_many(seed.user_docs())
+            await db.categories.insert_one(seed.category_doc())
             await db.products.insert_one(seed.product_doc())
             await db.sellerListings.insert_many(seed.listing_docs())
             stats = await fetch_product_seller_stats(db, seed.product_id)
             return stats, seed.expected
         finally:
-            client.close()
+            try:
+                if client is not None:
+                    await client.drop_database(iso_name)
+            finally:
+                if client is not None:
+                    client.close()
 
     stats, expected = asyncio.run(scenario())
     assert stats["listingCount"] == expected["listingCount"]
+    assert stats["totalActiveListingCount"] == expected["totalActiveListingCount"]
     assert stats["sellerCount"] == expected["sellerCount"]
     assert stats["verifiedSellerCount"] == expected["verifiedSellerCount"]
 
@@ -196,17 +248,22 @@ def test_seo_payload_distinguishes_listings_sellers_verified(shared_client, seed
 
     assert data["sellerCount"] == seed.expected["sellerCount"]
     assert data["listingCount"] == seed.expected["listingCount"]
+    assert data["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
     assert data["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]
 
-    # Generated copy carries the ELIGIBLE seller number, never the listing count.
-    assert f"{seed.expected['sellerCount']}+ verified sellers" in data["seoDescription"]
-    assert f"{seed.expected['listingCount']}+ verified sellers" not in data["seoDescription"]
-    assert f"{seed.expected['sellerCount']}+ verified sellers" in data["jsonLd"]["description"]
+    # SEO copy never claims a supplier count below two, and never makes an
+    # unsupported verification claim. With one eligible seller the "N+ sellers"
+    # sentence is correctly absent (the generator only emits it for count > 1).
+    assert f"{seed.expected['sellerCount']}+ sellers" not in data["seoDescription"]
+    assert "verified sellers" not in data["seoDescription"].lower()
+    assert "verified sellers" not in data["jsonLd"]["description"].lower()
+    assert "sellers with transparent pricing" not in data["jsonLd"]["description"]
 
-    # Cards shown are only from counted eligible sellers (2 + 1 listings).
+    # Cards shown are only from counted eligible (GST-verified) sellers: the unverified
+    # "Beta Traders" must not appear publicly.
     cards = [s for group in data["sellersByCity"].values() for s in group]
-    assert len(cards) == 3
-    assert {c["companyName"] for c in cards} == {"Alpha Works", "Beta Traders"}
+    assert len(cards) == 2
+    assert {c["companyName"] for c in cards} == {"Alpha Works"}
 
 
 def test_product_detail_counts_are_eligible_sellers_not_cards(shared_client, seeded):
@@ -217,6 +274,7 @@ def test_product_detail_counts_are_eligible_sellers_not_cards(shared_client, see
 
     assert data["sellerCount"] == seed.expected["sellerCount"]
     assert data["listingCount"] == seed.expected["listingCount"]
+    assert data["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
     assert data["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]
 
 
@@ -228,4 +286,5 @@ def test_enterprise_summary_matches_authoritative_counts(shared_client, seeded):
 
     assert summary["sellerCount"] == seed.expected["sellerCount"]
     assert summary["listingCount"] == seed.expected["listingCount"]
+    assert summary["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
     assert summary["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]

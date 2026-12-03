@@ -5,7 +5,7 @@ import { Package, Users, ArrowRight } from 'lucide-react';
 
 export const metadata: Metadata = {
   title: 'All Products - UdyogConnect',
-  description: 'Browse industrial products from verified sellers. Steel, electrical equipment, chemicals, building materials and more.',
+  description: 'Browse industrial products from sellers. Steel, electrical equipment, chemicals, building materials and more.',
 };
 
 export const revalidate = 60; // 1 minute
@@ -86,7 +86,7 @@ export default async function ProductsPage() {
               <h1 className="text-2xl font-bold text-gray-900">All Products</h1>
               <p className="text-gray-500">
                 {products.length > 0 
-                  ? `${products.length} products from verified sellers`
+                  ? `${products.length} products from sellers`
                   : 'No products currently available'}
               </p>
             </div>
@@ -150,7 +150,7 @@ export default async function ProductsPage() {
               <Package className="h-16 w-16 text-gray-300 mx-auto mb-4" />
               <h3 className="text-lg font-semibold text-gray-900 mb-2">No Products Currently Available</h3>
               <p className="text-gray-500 max-w-md mx-auto">
-                Products appear here when verified sellers list them for sale.
+                Products appear here when sellers list them for sale.
                 Check back later for new listings.
               </p>
             </div>

@@ -1,6 +1,7 @@
 import { MetadataRoute } from 'next';
 
 import { SITE_URL } from '@/lib/siteUrl';
+import { assembleSitemapEntries, buildCategorySitemapRecords, CategoryCompletenessError, formatCategoryCompletenessReport } from '@/lib/sitemapUrls';
 const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BACKEND_URL || 'https://midconnect.onrender.com';
 
 // Route-level ISR: re-evaluate the sitemap hourly (matches the per-fetch
@@ -18,8 +19,8 @@ const MAX_CITIES = 20;
 // Only high-commercial-value intents are crawled to keep sitemap focused.
 const SUPPORTED_INTENTS = ['price', 'suppliers'] as const;
 
-// Google recommends ≤ 50 000 URLs per sitemap. We self-cap much lower for crawl efficiency.
-const MAX_URLS = 45000;
+// Sitemap protocol limit is 50 000 URLs per file. assembleSitemapEntries
+// enforces it: an overflow throws instead of silently dropping URLs.
 
 interface Category {
   _id: string;
@@ -73,22 +74,26 @@ async function fetchSitemapJson(url: string, label: string): Promise<unknown> {
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   // Google Search Console flags full ISO timestamps; use YYYY-MM-DD only.
-  const today = new Date().toISOString().split('T')[0];
-  const toDateOnly = (iso?: string | null): string => {
-    if (!iso) return today;
-    return iso.split('T')[0] || today;
+  // A missing or unparseable source timestamp yields undefined: lastmod is
+  // then omitted. Today's date is never substituted (it would change on every
+  // request and is not a modification time).
+  const toDateOnly = (iso?: string | null): string | undefined => {
+    if (!iso) return undefined;
+    const day = iso.split('T')[0];
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : undefined;
   };
 
-  // Static pages - always included
+  // Static pages carry no reliable modification timestamp in this codebase
+  // (no per-page source date exists), so lastModified is intentionally omitted.
   const staticPages: MetadataRoute.Sitemap = [
-    { url: SITE_URL, lastModified: today, changeFrequency: 'daily', priority: 1.0 },
-    { url: `${SITE_URL}/products`, lastModified: today, changeFrequency: 'daily', priority: 0.9 },
-    { url: `${SITE_URL}/categories`, lastModified: today, changeFrequency: 'weekly', priority: 0.9 },
-    { url: `${SITE_URL}/about`, lastModified: today, changeFrequency: 'monthly', priority: 0.5 },
-    { url: `${SITE_URL}/contact`, lastModified: today, changeFrequency: 'monthly', priority: 0.5 },
-    { url: `${SITE_URL}/pricing`, lastModified: today, changeFrequency: 'monthly', priority: 0.6 },
-    { url: `${SITE_URL}/privacy`, lastModified: today, changeFrequency: 'yearly', priority: 0.3 },
-    { url: `${SITE_URL}/terms`, lastModified: today, changeFrequency: 'yearly', priority: 0.3 },
+    { url: SITE_URL, changeFrequency: 'daily', priority: 1.0 },
+    { url: `${SITE_URL}/products`, changeFrequency: 'daily', priority: 0.9 },
+    { url: `${SITE_URL}/categories`, changeFrequency: 'weekly', priority: 0.9 },
+    { url: `${SITE_URL}/about`, changeFrequency: 'monthly', priority: 0.5 },
+    { url: `${SITE_URL}/contact`, changeFrequency: 'monthly', priority: 0.5 },
+    { url: `${SITE_URL}/pricing`, changeFrequency: 'monthly', priority: 0.6 },
+    { url: `${SITE_URL}/privacy`, changeFrequency: 'yearly', priority: 0.3 },
+    { url: `${SITE_URL}/terms`, changeFrequency: 'yearly', priority: 0.3 },
   ];
 
   let productPages: MetadataRoute.Sitemap = [];
@@ -122,19 +127,17 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 
   // Batch 6 final remediation (owner correction 7): category sitemap entries
   // use ONLY persisted canonical slugs. No fallback slug is generated from the
-  // category name here — a guessed name-slug would not resolve once
-  // /categories/{slug} answers 404 for unknown slugs.
-  const categoriesWithSlugs = categories.filter(
-    (category): category is Category & { slug: string } =>
-      typeof category.slug === 'string' && category.slug.length > 0
-  );
-  const categoriesMissingSlug = categories.length - categoriesWithSlugs.length;
-  if (categoriesMissingSlug > 0) {
-    console.warn(
-      `[sitemap] ${categoriesMissingSlug}/${categories.length} categories have no persisted slug and were omitted (run V20 backfill)`
-    );
+  // category name or id; that would not resolve on /categories/{slug}.
+  // Completeness is reported, not hidden: every excluded category is listed in
+  // one console.error, and SITEMAP_STRICT_CATEGORY_SLUGS=true fails the route.
+  const { records: categoryRecords, report: categoryReport } = buildCategorySitemapRecords(categories);
+  if (!categoryReport.complete) {
+    console.error(formatCategoryCompletenessReport(categoryReport));
+    if (process.env.SITEMAP_STRICT_CATEGORY_SLUGS === 'true') {
+      throw new CategoryCompletenessError(categoryReport);
+    }
   }
-  categoryPages = categoriesWithSlugs.map((category) => ({
+  categoryPages = categoryRecords.map((category) => ({
     url: `${SITE_URL}/categories/${category.slug}`,
     lastModified: toDateOnly(category.updatedAt),
     changeFrequency: 'weekly' as const,
@@ -172,13 +175,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     }
   }
 
-  const all = [
-    ...staticPages,
-    ...productPages,
-    ...categoryPages,
-    ...cityPages,
-    ...intentPages,
-  ];
-  // Safety cap well below Google's 50 000-URL limit.
-  return all.slice(0, MAX_URLS);
+  // Dedupe and enforce the protocol limit. Throws on overflow; never truncates.
+  return assembleSitemapEntries([
+    staticPages,
+    productPages,
+    categoryPages,
+    cityPages,
+    intentPages,
+  ]);
 }

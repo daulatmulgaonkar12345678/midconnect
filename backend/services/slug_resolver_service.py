@@ -148,7 +148,7 @@ class SlugResolverService:
         # === Priority 1: Exact slug match ===
         exact_match = await self.db.products.find_one(
             {"slug": decoded},
-            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1}
+            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
         )
         if exact_match:
             return exact_match, False, exact_match.get("slug"), [exact_match]
@@ -159,7 +159,7 @@ class SlugResolverService:
         if decoded != decoded.lower():
             normalized_match = await self.db.products.find_one(
                 {"slug": {"$regex": "^" + re.escape(decoded) + "$", "$options": "i"}},
-                {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1}
+                {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
             )
             if normalized_match:
                 canonical = normalized_match.get("slug")
@@ -171,7 +171,7 @@ class SlugResolverService:
                 oid = ObjectId(decoded)
                 oid_match = await self.db.products.find_one(
                     {"_id": oid},
-                    {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1}
+                    {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
                 )
                 if oid_match:
                     canonical = oid_match.get("slug")
@@ -185,7 +185,7 @@ class SlugResolverService:
                 {"legacySlugs": decoded},
                 {"legacyIds": decoded}
             ]},
-            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1}
+            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
         )
         if legacy_match:
             canonical = legacy_match.get("slug")

@@ -12,6 +12,9 @@ import csv
 import json
 import logging
 
+from services.seo_refresh_queue import enqueue_for_listing, enqueue_for_product
+from services.seo_content_validation import SEO_STATUS_PENDING
+
 from utils.permissions import authenticate_user, resolve_seller_id
 
 logger = logging.getLogger(__name__)
@@ -1217,9 +1220,15 @@ def init_export_import_router(db, verify_token_func):
                         "description": row_data.get("Description", ""),
                         "status": "active",
                         "createdAt": now,
-                        "updatedAt": now
+                        "updatedAt": now,
+                        # Explicit: a new product has no approved SEO and stays hidden until the worker approves it.
+                        "seoValidationStatus": SEO_STATUS_PENDING,
+                        "seoManuallyEdited": False
                     }
                     result = await db.products.insert_one(product_doc)
+                    # SEO: queue only after the product is persisted. enqueue_for_product never raises;
+                    # if the queue fails the product stays PENDING and is not publicly visible.
+                    await enqueue_for_product(db, result.inserted_id, "import_product_created")
 
                     # Create seller listing
                     listing_doc = {
@@ -1233,7 +1242,9 @@ def init_export_import_router(db, verify_token_func):
                         "createdAt": now,
                         "updatedAt": now
                     }
-                    await db.sellerListings.insert_one(listing_doc)
+                    listing_result = await db.sellerListings.insert_one(listing_doc)
+                    # SEO: new public listing (price/stock) for this product; enqueue is deduped per product.
+                    await enqueue_for_listing(db, listing_result.inserted_id, "import_listing_created")
                     imported += 1
 
                 elif data_type == "inventory":
@@ -1262,10 +1273,16 @@ def init_export_import_router(db, verify_token_func):
                     if alert:
                         update_fields["lowStockAlert"] = int(float(alert))
 
+                    target_listing = await db.sellerListings.find_one(
+                        {"productId": product["_id"], "sellerId": ObjectId(seller_id)}, projection={"_id": 1}
+                    )
                     await db.sellerListings.update_one(
                         {"productId": product["_id"], "sellerId": ObjectId(seller_id)},
                         {"$set": update_fields}
                     )
+                    # SEO: price/stock changed on a public listing; deduped per product.
+                    if target_listing:
+                        await enqueue_for_listing(db, target_listing["_id"], "import_inventory_updated")
                     imported += 1
 
                 elif data_type == "suppliers":

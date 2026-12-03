@@ -1222,7 +1222,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                     {/* Get unique sellers */}
                     {sellers.map(s => (
                       <option key={s.sellerId} value={s.sellerId}>
-                        {s.companyName || 'Verified Seller'}
+                        {s.companyName || 'Seller'}
                       </option>
                     ))}
                   </select>

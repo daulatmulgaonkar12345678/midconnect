@@ -480,16 +480,9 @@ def init_referral_router(db, verify_token_func):
             return None
         return config
 
-    # Seed on router init
-    import asyncio
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            loop.create_task(_seed_plan_config())
-        else:
-            loop.run_until_complete(_seed_plan_config())
-    except RuntimeError:
-        pass
+    # Expose async initialization for FastAPI startup.
+    # Never execute Motor operations during router initialization/import.
+    router.initialize_plan_config = _seed_plan_config
 
     # ── Legacy: Invoice-based commission (kept for backward compat) ──
 
