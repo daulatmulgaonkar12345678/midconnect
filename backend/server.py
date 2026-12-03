@@ -3511,6 +3511,12 @@ async def admin_verify_gst(
     
     # If verified, make all seller's draft listings active
     if verified:
+        # Authoritative approval transition: a newly onboarded seller in sellerStatus "pending"
+        # is promoted to "approved" here, the same conditional write the governance approve route
+        # uses. Only a seller still "pending" with GST verified matches, so suspended, banned,
+        # rejected or missing-status sellers are never promoted by this route.
+        from routers.admin_governance_router import promote_pending_seller
+        await promote_pending_seller(db, ObjectId(user_id), datetime.now(timezone.utc))
         # Restore ONLY listings this platform deactivated during a GST revocation (gstRevokedAt).
         from services.seller_listing_gst_lifecycle import restore_seller_listings
         listings_published = await restore_seller_listings(db, ObjectId(user_id))
@@ -4798,7 +4804,7 @@ async def get_products(
     Categories are visible ONLY based on listing's categoryId field.
     """
     logger.info(f"[Products API] Request with categoryId={category_id}")
-    from services.publication_eligibility import product_visibility_stage
+    from services.publication_eligibility import product_visibility_stage, publishable_seller_match
     from services.seo_category_events import category_version_lookup_stages
     base_match = {
         "status": "active",
@@ -4829,12 +4835,8 @@ async def get_products(
             "as": "seller_doc"
         }},
         {"$unwind": "$seller_doc"},
-        {"$match": {
-            "$or": [{"seller_doc.gst.verified": True}, {"seller_doc.gst.status": "verified"}],
-            "seller_doc.status": {"$nin": ["suspended", "banned"]},
-            "seller_doc.isBanned": {"$ne": True},
-            "seller_doc.isSuspended": {"$ne": True}
-        }},
+        # Shared publication predicate (GST verified, sellerStatus active/approved, not blocked).
+        {"$match": publishable_seller_match("seller_doc")},
         # Stage 2: Group by productId
         {"$group": {
             "_id": "$productId",
