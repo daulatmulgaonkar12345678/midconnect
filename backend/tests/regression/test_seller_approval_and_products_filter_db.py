@@ -215,6 +215,73 @@ def test_products_excludes_pending_seller_with_verified_gst():
     _run(_with_app(seed, check))
 
 
+@pytest.mark.parametrize("blocked_status", ["suspended", "banned", "rejected", "pending"])
+def test_products_hides_non_publishable_sellers_and_ignores_their_prices(blocked_status):
+    """Each non-publishable sellerStatus (GST verified) must not change /products.
+
+    Positive control: an approved, GST-verified seller's listing is visible.
+    Shared product: a blocked seller lists the same product at a lower price (1 vs 42);
+    the card must show sellerCount 1 and minPrice 42, not the blocked price.
+    Governance-style fields are written as the app writes them (sellerStatus plus
+    top-level status and isSuspended/isBanned flags where applicable).
+    """
+    async def seed(db):
+        approved = await _seed_seller(db, "approved", {"status": "verified", "verified": True})
+        blocked_fields = {"sellerStatus": blocked_status}
+        if blocked_status == "suspended":
+            blocked_fields.update({"status": "suspended", "isSuspended": True})
+        elif blocked_status == "banned":
+            blocked_fields.update({"status": "banned", "isBanned": True})
+        blocked = ObjectId()
+        await db.users.insert_one({
+            "_id": blocked, "roles": ["seller"], "isSeller": True, "email": f"{blocked}@test.local",
+            "gst": {"status": "verified", "verified": True}, "profile": {"city": "pune"},
+            "accountStatus": "active", "status": "active", **blocked_fields,
+        })
+        cat = await _seed_category(db)
+        shared = ObjectId()
+        await db.products.insert_one({
+            "_id": shared, "name": "Shared Pump", "slug": f"shared-pump-{blocked_status}",
+            "categoryId": cat, "isActive": True, "status": "active",
+            "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1,
+        })
+        await _seed_listing(db, approved, shared, cat)
+        await db.sellerListings.insert_one({
+            "status": "active", "isActive": True, "productId": shared, "sellerId": blocked,
+            "categoryId": cat, "categoryName": "Pumps", "productName": "Shared Pump",
+            "city": "pune", "pricingTiers": [{"minQty": 1, "pricePerUnit": 1}],
+            "images": [], "createdAt": None, "updatedAt": None,
+        })
+        blocked_only = ObjectId()
+        await db.products.insert_one({
+            "_id": blocked_only, "name": "Blocked Only Pump", "slug": f"blocked-only-pump-{blocked_status}",
+            "categoryId": cat, "isActive": True, "status": "active",
+            "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1,
+        })
+        await db.sellerListings.insert_one({
+            "status": "active", "isActive": True, "productId": blocked_only, "sellerId": blocked,
+            "categoryId": cat, "categoryName": "Pumps", "productName": "Blocked Only Pump",
+            "city": "pune", "pricingTiers": [{"minQty": 1, "pricePerUnit": 1}],
+            "images": [], "createdAt": None, "updatedAt": None,
+        })
+        return shared, blocked_only
+
+    async def check(client, db, ids):
+        shared, blocked_only = ids
+        resp = await client.get("/api/products")
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        items = payload if isinstance(payload, list) else payload.get("products", [])
+        by_id = {str(p.get("_id") or p.get("id")): p for p in items if isinstance(p, dict)}
+        assert str(blocked_only) not in by_id, f"{blocked_status} seller's only product must not appear"
+        card = by_id.get(str(shared))
+        assert card is not None, "product with an approved seller must still show"
+        assert card["sellerCount"] == 1, f"{blocked_status} seller must not count"
+        assert card["minPrice"] == 42, f"{blocked_status} seller's 1-unit price must not set the minimum"
+
+    _run(_with_app(seed, check))
+
+
 def test_products_card_counts_and_prices_exclude_non_publishable_sellers():
     async def seed(db):
         approved = await _seed_seller(db, "approved", {"status": "verified", "verified": True})
