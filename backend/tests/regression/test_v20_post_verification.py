@@ -516,3 +516,45 @@ def test_rollback_write_error_mid_run_is_incomplete_and_rerun_recovers(tmp_path,
     assert state1["Failing"]["slug"] == "pw-failing", "the failed document is never overwritten"
     assert rc2 == v20.EXIT_OK, "a rerun with the same backup completes the rollback"
     assert state2["Failing"]["slug"] == "orig-failing"
+
+
+# ---------------- API projection and index sparseness (pure) ----------------
+
+def test_api_projection_accepts_all_valid_slugs():
+    assert v20.api_projection_problems(_good_rows()) == []
+
+
+@pytest.mark.parametrize("bad_slug", [None, "", "   ", "Solar Panels", "a--b", 42])
+def test_api_projection_flags_slugs_the_api_would_return_unusable(bad_slug):
+    rows = _good_rows()
+    rows[0]["slug"] = bad_slug
+    problems = v20.api_projection_problems(rows)
+    assert len(problems) == 1
+
+
+def test_post_verify_fails_when_api_would_return_unusable_slug():
+    rows = _good_rows()
+    rows[0]["slug"] = None
+    report = v20.evaluate_post_migration(rows, {v20.INDEX_NAME: GOOD_INDEX})
+    assert report["passed"] is False
+    assert report["api_problem_count"] >= 1
+    assert any(f.startswith("API slug check:") for f in report["failures"])
+
+
+def test_post_verify_fails_when_index_is_unique_but_not_sparse():
+    index = dict(GOOD_INDEX, sparse=False)
+    report = v20.evaluate_post_migration(_good_rows(), {v20.INDEX_NAME: index})
+    assert report["passed"] is False
+    assert report["index_status"] == "incompatible"
+    assert any("sparse" in f for f in report["failures"])
+
+
+# ---------------- rollback concurrency guard (source pin) ----------------
+
+def test_rollback_update_is_conditional_on_assigned_slug():
+    """Rollback must never update by _id alone. The forward filter must keep
+    the slug equal to the assigned_slug recorded in the backup."""
+    import inspect
+    src = inspect.getsource(v20.do_rollback)
+    assert '{"_id": cat_id, "slug": assigned_slug' in src
+    assert "res.matched_count != 1" in src
