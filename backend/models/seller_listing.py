@@ -116,6 +116,12 @@ class SellerListingBase(BaseModel):
     
     # Status
     status: Literal["active", "inactive", "draft", "paused", "archived"] = "draft"
+    # Field-name precedence for listing activity (P0.2):
+    #   1. status is the source of truth.
+    #   2. is_active is the canonical stored flag and always equals status == "active".
+    #   3. isActive is a compatibility mirror written alongside is_active by
+    #      seller_products.py for existing readers (enterprise search, cron, location).
+    #      Readers must not treat isActive as authoritative when it disagrees with status.
     is_active: bool = Field(False, alias="is_active")
     
     # Commercial data

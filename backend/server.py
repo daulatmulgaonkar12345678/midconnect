@@ -475,6 +475,8 @@ DB_NAME = _raw_db_name.strip()
 db = None
 client = None
 mongo_connected = False
+_seo_refresh_worker = None  # SEORefreshWorker, one per process (services/seo_refresh_worker.py)
+_seo_reconciler_scheduler = None  # SEOReconcilerScheduler, opt-in (services/seo_refresh_reconciler.py)
 
 if not MONGO_URL:
     logger.error("❌ MONGO_URL environment variable is missing")
@@ -2200,17 +2202,13 @@ async def require_gst_verified_seller(credentials: HTTPAuthorizationCredentials 
     """
     user = await require_verified_seller(credentials)
     
-    # Check seller status (banned/suspended)
-    seller_status = user.get("sellerStatus", "active")
-    if seller_status == "banned":
+    # Check seller status (fail closed: only an explicitly publishable status passes;
+    # a missing, null or unknown sellerStatus is denied, never defaulted to active)
+    seller_status = user.get("sellerStatus")
+    if seller_status not in ("active", "approved"):
         raise HTTPException(
             status_code=403,
-            detail="Seller account is banned. Contact support for assistance."
-        )
-    if seller_status == "suspended":
-        raise HTTPException(
-            status_code=403,
-            detail="Seller account is suspended. Contact support for assistance."
+            detail="Seller account is not active. Contact support for assistance."
         )
     
     # Check GST verification status - SSOT: gst.status must be "verified"
@@ -3313,6 +3311,7 @@ async def become_seller(
     # Update user to seller (NO seller_type - badge comes from product)
     update_data = {
         "isSeller": True,
+        "sellerStatus": "pending",
         "profile.businessName": seller_data.businessName,
         "profile.state": seller_data.state,
         "profile.city": seller_data.city,
@@ -3512,21 +3511,28 @@ async def admin_verify_gst(
     
     # If verified, make all seller's draft listings active
     if verified:
-        listings_result = await db.sellerListings.update_many(
-            {
-                "sellerId": ObjectId(user_id),
-                "status": {"$in": ["inactive", "draft"]}
-            },
-            {"$set": {
-                "status": "active",
-                "publishedAt": datetime.now(timezone.utc),
-                "updatedAt": datetime.now(timezone.utc)
-            }}
-        )
-        listings_published = listings_result.modified_count
+        # Authoritative approval transition: a newly onboarded seller in sellerStatus "pending"
+        # is promoted to "approved" here, the same conditional write the governance approve route
+        # uses. Only a seller still "pending" with GST verified matches, so suspended, banned,
+        # rejected or missing-status sellers are never promoted by this route.
+        from routers.admin_governance_router import promote_pending_seller
+        await promote_pending_seller(db, ObjectId(user_id), datetime.now(timezone.utc))
+        # Restore ONLY listings this platform deactivated during a GST revocation (gstRevokedAt).
+        from services.seller_listing_gst_lifecycle import restore_seller_listings
+        listings_published = await restore_seller_listings(db, ObjectId(user_id))
+        if listings_published > 0:
+            from services.seo_refresh_queue import enqueue_for_seller
+            await enqueue_for_seller(db, ObjectId(user_id), "seller_gst_verified")
         logger.info(f"Admin {admin['email']} verified GST for user {user_id}. Published {listings_published} listings.")
     else:
-        logger.info(f"Admin {admin['email']} rejected GST for user {user_id}")
+        # GST rejection revokes marketplace visibility: unpublish every active listing.
+        # Stamp the listings this revocation deactivates so re-verification restores exactly those.
+        from services.seller_listing_gst_lifecycle import revoke_seller_listings
+        listings_unpublished = await revoke_seller_listings(db, ObjectId(user_id))
+        if listings_unpublished > 0:
+            from services.seo_refresh_queue import enqueue_for_seller
+            await enqueue_for_seller(db, ObjectId(user_id), "seller_gst_rejected")
+        logger.info(f"Admin {admin['email']} rejected GST for user {user_id}. Unpublished {listings_unpublished} listings.")
     
     return {
         "message": f"GST {'verified' if verified else 'rejected'} successfully",
@@ -4267,7 +4273,7 @@ async def delete_account(
     # If seller, unpublish all listings
     # SSOT: Use seller_listings with sellerId (ObjectId) and status field
     if user.get("isSeller"):
-        await db.sellerListings.update_many(
+        listings_result = await db.sellerListings.update_many(
             {"sellerId": ObjectId(user["_id"]), "status": "active"},
             {"$set": {
                 "status": "inactive",
@@ -4275,6 +4281,9 @@ async def delete_account(
                 "unpublishedAt": datetime.now(timezone.utc)
             }}
         )
+        if listings_result.modified_count > 0:
+            from services.seo_refresh_queue import enqueue_for_seller
+            await enqueue_for_seller(db, ObjectId(user["_id"]), "seller_account_deleted")
     
     logger.info(f"Account soft-deleted: user_id={user['_id']}, email={user.get('email')}")
     
@@ -4338,7 +4347,7 @@ async def restore_account(credentials: HTTPAuthorizationCredentials = Depends(se
     # Republish listings that were unpublished due to deletion
     # SSOT: Use seller_listings with sellerId (ObjectId)
     if user.get("isSeller"):
-        await db.sellerListings.update_many(
+        listings_result = await db.sellerListings.update_many(
             {
                 "sellerId": ObjectId(user["_id"]),
                 "unpublishedReason": "account_deleted"
@@ -4350,6 +4359,9 @@ async def restore_account(credentials: HTTPAuthorizationCredentials = Depends(se
                 "republishedAt": datetime.now(timezone.utc)
             }}
         )
+        if listings_result.modified_count > 0:
+            from services.seo_refresh_queue import enqueue_for_seller
+            await enqueue_for_seller(db, ObjectId(user["_id"]), "seller_account_restored")
     
     logger.info(f"Account restored: user_id={user['_id']}, email={user.get('email')}")
     
@@ -4445,7 +4457,7 @@ async def admin_restore_deleted_account(user_id: str, admin: dict = Depends(requ
     )
     
     # Republish listings - SSOT: sellerId is ObjectId in seller_listings
-    await db.sellerListings.update_many(
+    listings_result = await db.sellerListings.update_many(
         {"sellerId": ObjectId(user_id), "unpublishedReason": "account_deleted"},
         {"$set": {
             "status": "active",
@@ -4454,6 +4466,9 @@ async def admin_restore_deleted_account(user_id: str, admin: dict = Depends(requ
             "republishedAt": datetime.now(timezone.utc)
         }}
     )
+    if listings_result.modified_count > 0:
+        from services.seo_refresh_queue import enqueue_for_seller
+        await enqueue_for_seller(db, ObjectId(user_id), "seller_account_restored")
     
     logger.info(f"Admin {admin['email']} restored account: user_id={user_id}")
     
@@ -4761,6 +4776,9 @@ async def create_product_legacy(product: ProductCreate):
     
     try:
         await db.products.insert_one(prod_doc)
+        # Queue SEO for the new product. Never fails the create.
+        from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+        await _enqueue_seo_product(db, prod_doc["_id"], "product_created")
         logger.info(f"[Legacy] Created product: {product.name} (hash: {spec_hash[:8]}...)")
         return serialize_doc(prod_doc)
     except Exception as e:
@@ -4786,10 +4804,11 @@ async def get_products(
     Categories are visible ONLY based on listing's categoryId field.
     """
     logger.info(f"[Products API] Request with categoryId={category_id}")
-    
-    # Build base match filter
+    from services.publication_eligibility import product_visibility_stage, publishable_seller_match
+    from services.seo_category_events import category_version_lookup_stages
     base_match = {
         "status": "active",
+        "isActive": {"$ne": False},
         "$or": [
             {"isActive": True},
             {"isActive": {"$exists": False}}
@@ -4807,6 +4826,17 @@ async def get_products(
     pipeline = [
         # Stage 1: Filter active listings (and by category if specified)
         {"$match": base_match},
+        # Stage 1b: Publication policy - the listing's seller must be GST-verified and
+        # not suspended/banned. Revoked sellers' listings never reach the public list.
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller_doc"
+        }},
+        {"$unwind": "$seller_doc"},
+        # Shared publication predicate (GST verified, sellerStatus active/approved, not blocked).
+        {"$match": publishable_seller_match("seller_doc")},
         # Stage 2: Group by productId
         {"$group": {
             "_id": "$productId",
@@ -4829,6 +4859,10 @@ async def get_products(
             "path": "$product_info",
             "preserveNullAndEmptyArrays": True
         }},
+        # Stage 3b: Publication policy - product must be SEO-approved and not deleted/deactivated.
+        # Single rule source: services/publication_eligibility.product_visibility_stage.
+        product_visibility_stage("product_info"),
+        *category_version_lookup_stages("product_info"),
         # Stage 4: Lookup category from listing's categoryId
         {"$lookup": {
             "from": "categories",
@@ -5033,6 +5067,9 @@ async def create_product(
     try:
         result = await db.products.insert_one(product_doc)
         product_id = str(result.inserted_id)
+        # Queue SEO for the new product. Never fails the create.
+        from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+        await _enqueue_seo_product(db, result.inserted_id, "product_created")
         
         logger.info(f"[Products API] Product created: id={product_id}, seller={seller_id}, name={product.name}")
         
@@ -5072,14 +5109,15 @@ async def get_products_by_category(category_id: str):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid category ID format")
     
-    products = await db.products.find({
+    from services.publication_eligibility import public_product_query
+    products = await db.products.find(await public_product_query(db, {
         "$or": [
             {"categoryId": cat_oid},
             {"category_id": category_id}
         ],
         # SSOT: Use isActive (camelCase) - exclude soft-deleted
         "isActive": {"$ne": False},
-    }).sort("name", 1).to_list(500)  # Sort by name ascending
+    })).sort("name", 1).to_list(500)  # Sort by name ascending
     
     # Normalize field name for frontend and filter by active status
     result = []
@@ -5140,6 +5178,16 @@ async def get_product_with_sellers(product_identifier: str):
         if full_product:
             product_info = full_product
     
+    # Publication policy (services/publication_eligibility): SEO approval and
+    # product visibility. Not public -> same 404 as not found (no existence leak).
+    from services.publication_eligibility import product_is_publicly_visible, publicly_listed_product_ids
+    if not product_is_publicly_visible(product_info):
+        logger.warning(f"[ProductDetail] Product not publicly visible: {decoded_identifier}")
+        raise HTTPException(status_code=404, detail="Product not found")
+    # Eligible active seller listing is mandatory (same rule as GET /products/{id}).
+    if product_info["_id"] not in await publicly_listed_product_ids(db, [product_info["_id"]]):
+        logger.warning(f"[ProductDetail] No eligible seller listing: {decoded_identifier}")
+        raise HTTPException(status_code=404, detail="Product not found")
     logger.info(f"[ProductDetail] Found product: {product_info.get('name')} (slug: {canonical_slug})")
     
     # ==================== SELLER LISTINGS LOOKUP ====================
@@ -5171,6 +5219,11 @@ async def get_product_with_sellers(product_identifier: str):
         
         try:
             seller = await db.users.find_one({"_id": seller_id})
+            # Publication policy: a listing whose seller is not GST-verified or is
+            # suspended/banned is never shown publicly, even if the listing says active.
+            from services.publication_eligibility import seller_is_publishable
+            if not seller_is_publishable(seller):
+                continue
             if seller:
                 seller_info = {
                     "businessName": seller.get("businessName", "Seller"),
@@ -5246,6 +5299,11 @@ async def get_product_with_sellers(product_identifier: str):
         else:
             safe_images.append(img)
     
+    # Publication policy: a product with no publishable seller listing is not public.
+    # Same 404 as not found (no existence leak).
+    if not sellers:
+        raise HTTPException(status_code=404, detail="Product has no active sellers")
+
     # F1: sellerCount is the DISTINCT ELIGIBLE seller count (authoritative,
     # approved Phase 1 rules) — never the number of listing cards.
     from services.seller_stats_service import fetch_product_seller_stats
@@ -5264,6 +5322,7 @@ async def get_product_with_sellers(product_identifier: str):
         "normalized_spec_hash": product_info.get("normalized_spec_hash"),
         "sellerCount": seller_stats["sellerCount"],
         "listingCount": seller_stats["listingCount"],
+        "totalActiveListingCount": seller_stats["totalActiveListingCount"],
         "verifiedSellerCount": seller_stats["verifiedSellerCount"],
         "sellers": sellers
     }
@@ -5320,6 +5379,17 @@ async def get_product_seo_data(product_identifier: str):
     
     product_oid = product_info["_id"]
     product_name = product_info.get("name", "")
+    # Publication policy: SEO payload is public only for an approved, visible product.
+    from services.publication_eligibility import product_is_publicly_visible as _pub_visible
+    from services.publication_eligibility import publicly_listed_product_ids as _listed_ids
+    from services.publication_eligibility import PUBLISHABLE_SELLER_STATUSES as _PUBLISHABLE_SELLER_STATUSES
+    from services.publication_eligibility import publishable_seller_match as _publishable_seller_match
+    if not _pub_visible(product_info):
+        raise HTTPException(status_code=404, detail="Product not found")
+    # A publishable listing is mandatory: an approved product with no eligible seller
+    # must not expose SEO metadata (robots index, JSON-LD). Same 404 as the detail route.
+    if product_oid not in await _listed_ids(db, [product_oid]):
+        raise HTTPException(status_code=404, detail="Product not found")
     product_slug = product_info.get("slug", "")
     
     # Get category info
@@ -5349,7 +5419,7 @@ async def get_product_seo_data(product_identifier: str):
     # derived price/MOQ/city stat comes from a counted eligible seller and
     # can never contradict sellerCount.
     pipeline = [
-        {"$match": {"productId": product_oid, "status": "active"}},
+        {"$match": {"productId": product_oid, "status": "active", "isActive": True}},
         {"$lookup": {
             "from": "users",
             "localField": "sellerId",
@@ -5360,7 +5430,9 @@ async def get_product_seo_data(product_identifier: str):
         {"$match": {
             "sellerData.accountStatus": {"$ne": "deleted"},
             "sellerData.isActive": {"$ne": False},
-            "sellerData.sellerStatus": {"$nin": ["suspended", "banned"]},
+            "sellerData.sellerStatus": {"$in": _PUBLISHABLE_SELLER_STATUSES},
+            # Central policy: only GST-verified, non-blocked sellers reach JSON-LD.
+            **_publishable_seller_match("sellerData"),
         }},
         {"$project": {
             "_id": 1,
@@ -5370,10 +5442,18 @@ async def get_product_seo_data(product_identifier: str):
             "images": {"$slice": ["$images", 2]},
             "searchableAttributes": 1,
             "specifications": 1,
-            "companyName": {"$ifNull": ["$sellerData.profile.businessName", "Verified Seller"]},
+            # No placeholder: a missing business name stays null, so the seller
+            # name is omitted from JSON-LD rather than invented.
+            "companyName": {"$ifNull": ["$sellerData.profile.businessName", None]},
             "city": "$sellerData.profile.city",
             "state": "$sellerData.profile.state",
-            "badgeType": {"$ifNull": ["$sellerData.badgeType", "none"]}
+            "badgeType": {"$ifNull": ["$sellerData.badgeType", "none"]},
+            # JSON-LD availability inputs (read-only). Absent stock stays absent
+            # so it is reported as unknown, never as in stock.
+            "status": 1,
+            "stock": 1,
+            "currency": 1,
+            "sellerVerified": {"$eq": ["$sellerData.gst.verified", True]},
         }}
     ]
     
@@ -5404,7 +5484,7 @@ async def get_product_seo_data(product_identifier: str):
         
         sellers_for_jsonld.append({
             "sellerId": str(listing.get("sellerId")),
-            "companyName": listing.get("companyName", "Verified Seller"),
+            "companyName": listing.get("companyName") or None,
             "city": city,
             "state": listing.get("state"),
             "pricingTiers": listing.get("pricingTiers", []),
@@ -5412,6 +5492,10 @@ async def get_product_seo_data(product_identifier: str):
             "moq": moq,
             "images": listing.get("images", []),
             "badgeType": listing.get("badgeType", "none"),
+            "status": listing.get("status"),
+            "stock": listing.get("stock"),
+            "currency": listing.get("currency"),
+            "sellerVerified": bool(listing.get("sellerVerified")),
             "specifications": listing.get("specifications") or listing.get("searchableAttributes", {})
         })
     
@@ -5454,11 +5538,12 @@ async def get_product_seo_data(product_identifier: str):
     if category_id:
         try:
             cat_oid = ObjectId(category_id) if isinstance(category_id, str) else category_id
-            similar = await db.products.find({
+            from services.publication_eligibility import public_product_query
+            similar = await db.products.find(await public_product_query(db, {
                 "categoryId": cat_oid,
                 "_id": {"$ne": product_oid},
                 "isActive": {"$ne": False}
-            }).limit(5).to_list(5)
+            })).limit(5).to_list(5)
             similar_products = [{"_id": str(p["_id"]), "name": p.get("name"), "slug": p.get("slug")} for p in similar]
         except:
             pass
@@ -5492,6 +5577,7 @@ async def get_product_seo_data(product_identifier: str):
         sellers_for_jsonld,
         category_name,
         seller_count=seller_count,
+        description=seo_description,
     )
     
     breadcrumb_json_ld = seo_service.generate_breadcrumb_json_ld(
@@ -5534,6 +5620,7 @@ async def get_product_seo_data(product_identifier: str):
         "internalLinks": internal_links,
         "sellerCount": seller_count,
         "listingCount": seller_stats["listingCount"],
+        "totalActiveListingCount": seller_stats["totalActiveListingCount"],
         "verifiedSellerCount": seller_stats["verifiedSellerCount"],
         "sellersByCity": sellers_by_city,
         "minPrice": min_price,
@@ -5563,13 +5650,14 @@ async def search_products_by_name(q: str, limit: int = 10):
     if not q or len(q) < 2:
         return []
     
-    query = {
+    from services.publication_eligibility import public_product_query
+    query = await public_product_query(db, {
         "$or": [
             {"name": {"$regex": q, "$options": "i"}},
             {"family": {"$regex": q, "$options": "i"}},
             {"variant": {"$regex": q, "$options": "i"}}
         ]
-    }
+    })
     
     products = await db.products.find(query).limit(limit).to_list(limit)
     
@@ -5591,6 +5679,7 @@ async def product_typeahead(q: str, category_id: Optional[str] = None, limit: in
     if not q or len(q) < 2:
         return []
     
+    from services.publication_eligibility import public_product_query
     match_filter = {"active": True}
     if category_id:
         match_filter["categoryId"] = ObjectId(category_id)
@@ -5603,7 +5692,7 @@ async def product_typeahead(q: str, category_id: Optional[str] = None, limit: in
     ]
     
     pipeline = [
-        {"$match": match_filter},
+        {"$match": await public_product_query(db, match_filter)},
         {"$lookup": {
             "from": "categories",
             "localField": "categoryId",
@@ -5631,12 +5720,13 @@ async def product_typeahead(q: str, category_id: Optional[str] = None, limit: in
 @api_router.get("/products/hierarchy")
 async def get_product_hierarchy(category_id: Optional[str] = None):
     """Get product hierarchy: Category → Family → Variant for dropdown selection"""
+    from services.publication_eligibility import public_product_query
     match_filter = {"active": True}
     if category_id:
         match_filter["categoryId"] = ObjectId(category_id)
     
     pipeline = [
-        {"$match": match_filter},
+        {"$match": await public_product_query(db, match_filter)},
         {"$lookup": {
             "from": "categories",
             "localField": "categoryId",
@@ -5687,8 +5777,9 @@ async def get_product_hierarchy(category_id: Optional[str] = None):
 @api_router.get("/products/families/{category_id}")
 async def get_product_families(category_id: str):
     """Get unique product families within a category"""
+    from services.publication_eligibility import public_product_query
     pipeline = [
-        {"$match": {"categoryId": ObjectId(category_id), "active": True}},
+        {"$match": await public_product_query(db, {"categoryId": ObjectId(category_id), "active": True})},
         {"$group": {"_id": "$family"}},
         {"$project": {"_id": 0, "family": "$_id"}},
         {"$sort": {"family": 1}}
@@ -5699,11 +5790,12 @@ async def get_product_families(category_id: str):
 @api_router.get("/products/variants/{category_id}/{family}")
 async def get_product_variants(category_id: str, family: str):
     """Get product variants within a family"""
-    products = await db.products.find({
+    from services.publication_eligibility import public_product_query
+    products = await db.products.find(await public_product_query(db, {
         "categoryId": ObjectId(category_id),
         "family": family,
         "active": True
-    }).to_list(100)
+    })).to_list(100)
     return serialize_doc(products)
 
 # This route MUST come AFTER all specific /products/* routes to avoid conflicts
@@ -5714,9 +5806,14 @@ async def get_product(product_id: str):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid product ID")
 
+    from services.publication_eligibility import product_is_publicly_visible, publicly_listed_product_ids
     product = await db.products.find_one({"_id": obj_id})
 
-    if not product:
+    # Publication policy: same 404 for not found and not publicly visible.
+    # Product-level SEO/visibility AND at least one eligible active seller listing.
+    if not product or not product_is_publicly_visible(product):
+        raise HTTPException(status_code=404, detail="Product not found")
+    if obj_id not in await publicly_listed_product_ids(db, [obj_id]):
         raise HTTPException(status_code=404, detail="Product not found")
 
     return serialize_mongo_doc(product)
@@ -5799,6 +5896,9 @@ async def approve_product_request(request_id: str, admin: dict = Depends(require
         "created_from_request": ObjectId(request_id)
     }
     await db.products.insert_one(prod_doc)
+    # Queue SEO for the approved product. Never fails the approval.
+    from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+    await _enqueue_seo_product(db, prod_doc["_id"], "product_request_approved")
     
     # Update request status
     await db.product_requests.update_one(
@@ -5944,10 +6044,13 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
             if not existing.get("publishedAt"):
                 update_data["publishedAt"] = now
         
-        await db.sellerListings.update_one(
+        update_result = await db.sellerListings.update_one(
             {"_id": existing["_id"]},
             {"$set": update_data}
         )
+        if update_result.matched_count > 0:
+            from services.seo_refresh_queue import enqueue_for_product
+            await enqueue_for_product(db, product_oid, "listing_updated")
         
         # Fetch and return updated document
         updated = await db.sellerListings.find_one({"_id": existing["_id"]})
@@ -5994,7 +6097,9 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
         "publishedAt": now if not listing.isDraft else None
     }
     
-    await db.sellerListings.insert_one(listing_doc)
+    insert_result = await db.sellerListings.insert_one(listing_doc)
+    from services.seo_refresh_queue import enqueue_for_product
+    await enqueue_for_product(db, product_oid, "listing_created")
     logger.info(f"Seller {user['email']} created new listing for product {listing.productId}")
     return {
         **serialize_doc(listing_doc),
@@ -6158,10 +6263,13 @@ async def update_listing(listing_id: str, update: ListingUpdate, user: dict = De
     
     update_dict["updatedAt"] = datetime.now(timezone.utc)
     
-    await db.sellerListings.update_one(
+    update_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
         {"$set": update_dict}
     )
+    if update_result.matched_count > 0:
+        from services.seo_refresh_queue import enqueue_for_product
+        await enqueue_for_product(db, listing.get("productId"), "listing_route_updated")
     
     updated_listing = await db.sellerListings.find_one({"_id": listing_oid})
     return serialize_doc(updated_listing)
@@ -6246,12 +6354,10 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
             detail=f"GST verification required. Current status: {gst.get('status', 'none')}"
         )
     
-    # Check seller account status
-    seller_status = user_doc.get("sellerStatus", "active")
-    if seller_status == "banned":
-        raise HTTPException(status_code=403, detail="Seller account is banned")
-    if seller_status == "suspended":
-        raise HTTPException(status_code=403, detail="Seller account is suspended")
+    # Check seller account status (fail closed: allowlist, missing/unknown denied)
+    seller_status = user_doc.get("sellerStatus")
+    if seller_status not in ("active", "approved"):
+        raise HTTPException(status_code=403, detail="Seller account is not active")
     
     # ENTERPRISE GRADE: Validate all mandatory fields
     required_fields = {
@@ -6302,7 +6408,7 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
         )
     
     now = datetime.now(timezone.utc)
-    await db.sellerListings.update_one(
+    publish_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
         {"$set": {
             "status": "active",
@@ -6311,6 +6417,9 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
             "updatedAt": now
         }}
     )
+    if publish_result.matched_count > 0:
+        from services.seo_refresh_queue import enqueue_for_product
+        await enqueue_for_product(db, listing.get("productId"), "listing_published")
     
     return {"message": "Listing published successfully", "status": "active", "publishedAt": now.isoformat()}
 
@@ -6342,13 +6451,16 @@ async def unpublish_listing(listing_id: str, user: dict = Depends(require_auth))
         )
 
     now = datetime.now(timezone.utc)
-    await db.sellerListings.update_one(
+    unpublish_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
         {"$set": {
             "status": "draft",
             "updatedAt": now
         }}
     )
+    if unpublish_result.matched_count > 0:
+        from services.seo_refresh_queue import enqueue_for_product
+        await enqueue_for_product(db, listing.get("productId"), "listing_unpublished")
 
     logger.info(f"[SELLER] Listing {listing_id} unpublished (moved to draft) by seller {user.get('email')}")
     return {"message": "Listing moved to draft", "status": "draft"}
@@ -6382,7 +6494,7 @@ async def delete_listing(listing_id: str, user: dict = Depends(require_verified_
     
     # Soft-delete via isActive=false and status="archived"
     now = datetime.now(timezone.utc)
-    await db.sellerListings.update_one(
+    archive_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
         {"$set": {
             "status": "archived",
@@ -6392,6 +6504,9 @@ async def delete_listing(listing_id: str, user: dict = Depends(require_verified_
             "updatedAt": now
         }}
     )
+    if archive_result.matched_count > 0:
+        from services.seo_refresh_queue import enqueue_for_product
+        await enqueue_for_product(db, listing.get("productId"), "listing_archived")
     
     # Clear any search caches to ensure deleted listing doesn't appear
     # (Enterprise search service has its own cache)
@@ -8301,13 +8416,23 @@ async def admin_update_category(
     # mapping, or the reverse) can ever be observed. Conflict handling is
     # unchanged: a concurrent write that claims the derived slug first still
     # fails the unique slug index and answers 409.
-    rename_update = {"$set": update_data}
+    rename_add_to_set = None
     if renamed_from_slug and renamed_from_slug != update_data.get("slug"):
-        rename_update["$addToSet"] = {"legacySlugs": renamed_from_slug}
-    try:
-        await db.categories.update_one({"_id": ObjectId(category_id)}, rename_update)
-    except DuplicateKeyError:
-        raise HTTPException(status_code=409, detail="Category slug conflict; please retry")
+        rename_add_to_set = {"legacySlugs": renamed_from_slug}
+    # Event-first category change (services/seo_category_events) ONLY for SEO-relevant
+    # changes. A rename changes the SEO text and source fingerprint; other fields do not.
+    from services.seo_category_events import apply_category_change, CategoryVersionConflict
+    if "name" in update_data:
+        change = dict(update_data)
+        try:
+            await apply_category_change(db, ObjectId(category_id), change, rename_add_to_set)
+        except CategoryVersionConflict:
+            raise HTTPException(status_code=409, detail="Category changed concurrently; please retry")
+    else:
+        try:
+            await db.categories.update_one({"_id": ObjectId(category_id)}, {"$set": update_data})
+        except DuplicateKeyError:
+            raise HTTPException(status_code=409, detail="Category slug conflict; please retry")
     
     updated = await db.categories.find_one({"_id": ObjectId(category_id)})
     serialized = serialize_mongo_doc(updated)
@@ -9475,6 +9600,9 @@ async def admin_create_product(
     
     try:
         await db.products.insert_one(product_doc)
+        # Queue SEO for the new product. Never fails the create.
+        from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+        await _enqueue_seo_product(db, product_doc["_id"], "product_created")
     except Exception as e:
         # Handle race condition - another request created the product
         if "duplicate key error" in str(e).lower() or "E11000" in str(e):
@@ -9556,34 +9684,64 @@ async def admin_update_product(
     if updates.isActive is not None:
         update_data["isActive"] = updates.isActive
     
-    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": update_data})
-    
-    updated = await db.products.find_one({"_id": ObjectId(product_id)})
-    
-    # Auto-regenerate SEO if product name changed or SEO is weak
+    # Ordering (SEO race fix): compute every product and SEO field first, persist the
+    # complete update in ONE write, and enqueue the SEO refresh only after that write.
+    # The worker then reads the latest stored content and its source guard rejects
+    # any stale result.
     from services.seo_service import seo_service, SEO_VERSION as _SEO_V
-    if "name" in update_data or seo_service.should_regenerate_seo(updated):
-        category = await db.categories.find_one({"_id": updated.get("categoryId")})
+    from services.seo_refresh_queue import SEORefreshQueue as _SEOQ, ENTITY_PRODUCT as _SEO_PRODUCT
+    from services.seo_content_validation import SEO_STATUS_PENDING
+
+    # Only changes to fields that feed SEO (name, description, specs, family, variant,
+    # category, unit) invalidate the stored approval.
+    from services.seo_source_fingerprint import seo_revocation_update, touches_seo_source
+    seo_relevant = touches_seo_source(update_data) or "name" in update_data
+    revocation = seo_revocation_update(update_data, SEO_STATUS_PENDING)
+    if revocation:
+        # Previously approved text is no longer validated against the new content.
+        update_data.update(revocation)
+        update_data["seoValidatedAt"] = datetime.now(timezone.utc)
+
+    # Regeneration is computed from the ACTUAL post-update document, not a second write.
+    merged = {**existing, **update_data}
+    # Manual SEO is never regenerated or overwritten (seoManuallyEdited protection).
+    regen_needed = (
+        not merged.get("seoManuallyEdited")
+        and ("name" in update_data or seo_service.should_regenerate_seo(merged))
+    )
+    if regen_needed:
+        category = await db.categories.find_one({"_id": merged.get("categoryId")})
         category_name = category.get("name") if category else None
         existing_slugs = await db.products.distinct("slug", {"_id": {"$ne": ObjectId(product_id)}})
-        
         seo_update = {
-            "seoTitle": seo_service.generate_seo_title(updated["name"], category_name),
-            "seoDescription": seo_service.generate_seo_description(updated["name"], category_name, 0),
+            "seoTitle": seo_service.generate_seo_title(merged["name"], category_name),
+            "seoDescription": seo_service.generate_seo_description(merged["name"], category_name, 0),
             "seoContent": seo_service.generate_seo_content(
-                updated["name"], category_name, updated.get("specifications", {}),
-                updated.get("description"), 0, []
+                merged["name"], category_name, merged.get("specifications", {}),
+                merged.get("description"), 0, []
             ),
             "seoVersion": _SEO_V,
-            "seoGeneratedAt": datetime.now(timezone.utc).isoformat()
+            "seoGeneratedAt": datetime.now(timezone.utc).isoformat(),
         }
-        # Only update slug if name changed or slug is missing
-        if "name" in update_data or not updated.get("slug"):
-            seo_update["slug"] = seo_service.generate_seo_slug(updated["name"], category_name, existing_slugs)
-        
-        await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": seo_update})
-        updated = await db.products.find_one({"_id": ObjectId(product_id)})
-        logger.info(f"SEO auto-regenerated for product {product_id}")
+        if "name" in update_data or not merged.get("slug"):
+            seo_update["slug"] = seo_service.generate_seo_slug(merged["name"], category_name, existing_slugs)
+        update_data.update(seo_update)
+        # A regenerated text is never approved until the worker validates it.
+        if not seo_relevant:
+            update_data["seoValidationStatus"] = SEO_STATUS_PENDING
+
+    # Single persisted write of the complete update (manual SEO fields are never
+    # generated here, and seoManuallyEdited is left untouched).
+    await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": update_data})
+
+    # Enqueue only after the complete update is persisted. If the enqueue fails the
+    # product stays PENDING (hidden): it can never keep an outdated approval.
+    try:
+        await _SEOQ(db).enqueue(_SEO_PRODUCT, product_id, "product_updated")
+    except Exception as _seo_exc:
+        logger.error(f"SEO refresh enqueue failed for product {product_id}: {type(_seo_exc).__name__}")
+
+    updated = await db.products.find_one({"_id": ObjectId(product_id)})
     
     # Safe serialization
     serialized = serialize_mongo_doc(updated)
@@ -9614,7 +9772,7 @@ async def admin_delete_product(
             detail=f"Cannot delete product. {listing_count} active seller listings exist. Use force=true to soft-delete anyway."
         )
     
-    await db.products.update_one(
+    soft_result = await db.products.update_one(
         {"_id": ObjectId(product_id)},
         {"$set": {
             "isActive": False,  # SSOT: camelCase
@@ -9622,6 +9780,10 @@ async def admin_delete_product(
             "deletedBy": str(admin["_id"])
         }}
     )
+    # Enqueue only after a confirmed write, so the public SEO/sitemap drops the product.
+    if soft_result.matched_count == 1:
+        from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+        await _enqueue_seo_product(db, ObjectId(product_id), "product_deactivated")
     
     logger.info(f"Admin {admin['email']} soft-deleted product: {product_id}")
     return {"message": "Product deactivated successfully"}
@@ -9819,10 +9981,13 @@ async def admin_restore_user(
     )
     
     # SSOT: Republish user's listings using seller_listings with sellerId
-    await db.sellerListings.update_many(
+    listings_result = await db.sellerListings.update_many(
         {"sellerId": ObjectId(user_id), "unpublishedReason": "account_deleted"},
         {"$set": {"status": "active"}, "$unset": {"unpublishedReason": ""}}
     )
+    if listings_result.modified_count > 0:
+        from services.seo_refresh_queue import enqueue_for_seller
+        await enqueue_for_seller(db, ObjectId(user_id), "seller_account_restored")
     
     logger.info(f"Admin {admin['email']} restored user account: {user_id}")
     return {"message": "User account restored successfully"}
@@ -12829,6 +12994,9 @@ async def admin_migrate_category_ids(admin: dict = Depends(require_admin)):
                 {"_id": prod["_id"]},
                 {"$set": update_needed}
             )
+            # categoryId changes the SEO source: queue a refresh (never fails the migration)
+            from services.seo_refresh_queue import enqueue_for_product as _enq
+            await _enq(db, prod["_id"], "product_category_normalized")
             fixed_count += 1
     
     logger.info(f"Admin {admin['email']} ran category ID migration: {fixed_count} products fixed")
@@ -12898,11 +13066,15 @@ async def admin_migrate_generate_seo_slugs(admin: dict = Depends(require_admin))
             # Generate slug
             new_slug = seo_service.generate_seo_slug(product_name, category_name, existing_slugs)
             
-            # Update product
+            # Update product. A new slug is a new public URL: invalidate any prior approval
+            # so the product is not public under an unvalidated URL until the worker re-approves it.
             await db.products.update_one(
                 {"_id": prod["_id"]},
-                {"$set": {"slug": new_slug, "updatedAt": datetime.now(timezone.utc)}}
+                {"$set": {"slug": new_slug, "updatedAt": datetime.now(timezone.utc), "seoValidationStatus": "PENDING"}}
             )
+            # The slug is the public URL: queue a refresh (never fails the migration)
+            from services.seo_refresh_queue import enqueue_for_product as _enq
+            await _enq(db, prod["_id"], "product_slug_backfilled")
             
             # Add to existing slugs to ensure next iteration doesn't duplicate
             existing_slugs.append(new_slug)
@@ -13118,6 +13290,16 @@ async def resolve_product_endpoint(identifier: str):
     product, needs_redirect, canonical_slug, _ = await resolver.resolve_slug(decoded)
     
     if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    # Publication policy: this public resolver returns SEO text, so it must only
+    # answer for a product that is publicly visible (approved, not deleted/deactivated).
+    # Anything else is the same 404 as not found (no existence leak).
+    from services.publication_eligibility import product_is_publicly_visible, publicly_listed_product_ids
+    if not product_is_publicly_visible(product):
+        raise HTTPException(status_code=404, detail="Product not found")
+    # Eligible active seller listing is mandatory (same rule as /products/detail).
+    if product["_id"] not in await publicly_listed_product_ids(db, [product["_id"]]):
         raise HTTPException(status_code=404, detail="Product not found")
     
     return {
@@ -13372,9 +13554,14 @@ async def get_product_available_cities(product_slug: str):
     
     # Resolve product
     resolver = create_resolver(db)
-    product = await resolver.resolve_product(decoded_slug, {"_id": 1, "name": 1, "slug": 1})
+    from services.publication_eligibility import product_is_publicly_visible
+    product = await resolver.resolve_product(decoded_slug, {"_id": 1, "name": 1, "slug": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1})
     
-    if not product:
+    # Publication policy: not public -> same 404 as not found
+    if not product or not product_is_publicly_visible(product):
+        raise HTTPException(status_code=404, detail="Product not found")
+    from services.seo_category_events import product_is_category_current
+    if not await product_is_category_current(db, product):
         raise HTTPException(status_code=404, detail="Product not found")
     
     # Get available cities
@@ -13548,6 +13735,68 @@ async def get_sitemap_city_pages(
     }
 
 
+@api_router.get("/admin/seo/products/{product_id}/status")
+async def admin_product_seo_status(product_id: str, admin: dict = Depends(require_admin)):
+    """
+    Admin-only: operational SEO status for one product (queue state, retries,
+    last failure, validation errors, fingerprint freshness, category version).
+    Read-only. No stack traces; the queue error text is the bounded, sanitized
+    value stored by the worker.
+    """
+    from services.seo_status_service import admin_view, load_product_status_inputs
+    try:
+        oid = ObjectId(product_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid product ID")
+    product, job, category = await load_product_status_inputs(db, oid)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return admin_view(product, job, category)
+
+
+@api_router.get("/admin/seo/refresh-queue/health")
+async def admin_seo_refresh_queue_health(admin: dict = Depends(require_admin)):
+    """
+    Admin-only aggregate queue health. Returns counts and ages only: no job
+    payloads, no error text, no stack traces, no seller data.
+    """
+    from services.seo_refresh_queue import SEORefreshQueue
+    from services.seo_refresh_worker import SEORefreshWorker  # noqa: F401
+    queue = SEORefreshQueue(db)
+    counts = await queue.status_counts()
+    oldest = await queue.oldest_pending_at()
+    oldest_age_seconds = None
+    if oldest is not None:
+        from datetime import timezone as _tz
+        ts = oldest if oldest.tzinfo else oldest.replace(tzinfo=_tz.utc)
+        oldest_age_seconds = int((datetime.now(_tz.utc) - ts).total_seconds())
+    return {
+        "counts": counts,
+        "oldestPendingAgeSeconds": oldest_age_seconds,
+        "workerRunning": _seo_refresh_worker is not None and _seo_refresh_worker.running,
+    }
+
+
+@api_router.post("/internal/seo/revalidate-product/{product_id}")
+async def internal_revalidate_product_seo(product_id: str, request: Request):
+    """
+    Server-to-server: queue a PRODUCT SEO refresh. Token-gated (see
+    services/seo_revalidation.py). Narrow by design: no paths, tags or caches.
+    """
+    from services.seo_revalidation import (
+        HEADER_NAME, RevalidationRefused, check_token, parse_product_id,
+    )
+    from services.seo_refresh_queue import SEORefreshQueue, ENTITY_PRODUCT
+    try:
+        check_token(request.headers.get(HEADER_NAME))
+        oid = parse_product_id(product_id)
+    except RevalidationRefused as refusal:
+        raise HTTPException(status_code=refusal.status, detail=refusal.reason)
+
+    job = await SEORefreshQueue(db).enqueue(ENTITY_PRODUCT, str(oid), "manual_revalidate")
+    return {"queued": True, "productId": str(oid), "status": job.get("status")}
+
+
 @api_router.post("/admin/seo/bulk-regenerate")
 async def admin_bulk_regenerate_seo(
     force: bool = Query(False, description="Regenerate even manually-edited SEO"),
@@ -13668,20 +13917,14 @@ async def admin_bulk_regenerate_seo(
             )
 
             if not dry_run:
-                update_data = {
-                    "seoTitle": new_title,
-                    "seoDescription": new_desc,
-                    "seoContent": new_content,
-                    "seoVersion": SEO_VERSION,
-                    "seoGeneratedAt": _dt.now(_tz.utc).isoformat(),
-                }
-                if not own_slug or not own_slug.endswith("-supplier-india"):
-                    update_data["slug"] = new_slug
-                    existing_slugs.add(new_slug)
-                else:
-                    existing_slugs.add(own_slug)
-
-                await db.products.update_one({"_id": product_id}, {"$set": update_data})
+                # Queue-only: this endpoint never writes SEO text, slug or validation
+                # status. The SEO worker regenerates and validates from the current source
+                # with its atomic guard. Previously APPROVED SEO stays public until a
+                # successful worker run replaces it; a failed run leaves it untouched.
+                # Manual SEO is never regenerated here (needs_regen returns False).
+                from services.seo_refresh_queue import enqueue_for_product as _enq
+                await _enq(db, product_id, "bulk_seo_regenerated")
+                existing_slugs.add(own_slug or new_slug)
 
             updated.append({
                 "name": product_name,
@@ -14188,6 +14431,15 @@ async def startup_db_client():
     global client, db, mongo_connected
     logger.info("Application starting up...")
 
+    # Seed referral plan configuration on the active FastAPI event loop.
+    try:
+        await referral_router.initialize_plan_config()
+        logger.info("Referral plan configuration initialized")
+    except Exception as e:
+        logger.warning(
+            f"Could not initialize referral plan configuration: {type(e).__name__}"
+        )
+
     # The Motor client already exists from import time (required by the
     # module-level router wiring above) and binds to THIS serving loop at its
     # first operation (see the NOTE above); it must never be created twice.
@@ -14210,6 +14462,39 @@ async def startup_db_client():
     
     # Start integrity check in background
     asyncio.create_task(run_enterprise_integrity_check())
+
+    async def start_seo_refresh_worker():
+        """Persistent SEO refresh queue worker (one per process, never blocks startup)."""
+        global _seo_refresh_worker
+        await asyncio.sleep(4)
+        try:
+            from services.seo_refresh_worker import SEORefreshWorker
+            if _seo_refresh_worker is None and db is not None:
+                _seo_refresh_worker = SEORefreshWorker(db)
+                await _seo_refresh_worker.start()
+        except Exception as e:
+            logger.warning(f"⚠️ SEO refresh worker not started: {type(e).__name__}")
+
+    asyncio.create_task(start_seo_refresh_worker())
+
+    # SEO reconciler scheduler: OFF unless SEO_RECONCILER_ENABLED=true (opt-in, bounded).
+    async def start_seo_reconciler_scheduler():
+        global _seo_reconciler_scheduler
+        await asyncio.sleep(8)
+        try:
+            from services.seo_refresh_reconciler import SEOReconcilerScheduler
+            enabled = os.getenv("SEO_RECONCILER_ENABLED", "false").strip().lower() == "true"
+            if not enabled:
+                logger.info("SEO reconciler scheduler disabled (SEO_RECONCILER_ENABLED not true)")
+                return
+            interval = float(os.getenv("SEO_RECONCILER_INTERVAL_SECONDS", "300"))
+            if _seo_reconciler_scheduler is None and db is not None:
+                _seo_reconciler_scheduler = SEOReconcilerScheduler(db, interval=interval)
+                await _seo_reconciler_scheduler.start()
+        except Exception as e:
+            logger.warning(f"SEO reconciler scheduler not started: {type(e).__name__}")
+
+    asyncio.create_task(start_seo_reconciler_scheduler())
     
     async def initialize_smart_search():
         """Initialize smart search cache in background"""
@@ -14381,7 +14666,13 @@ async def startup_db_client():
 @app.on_event("shutdown")
 async def shutdown_db_client():
     """Close database connection on shutdown"""
-    global client, db, mongo_connected
+    global client, db, mongo_connected, _seo_refresh_worker, _seo_reconciler_scheduler
+    if _seo_reconciler_scheduler is not None:
+        await _seo_reconciler_scheduler.stop()
+        _seo_reconciler_scheduler = None
+    if _seo_refresh_worker is not None:
+        await _seo_refresh_worker.stop()
+        _seo_refresh_worker = None
     if client is not None:
         client.close()
     client = None

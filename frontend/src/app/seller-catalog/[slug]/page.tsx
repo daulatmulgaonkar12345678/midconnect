@@ -1,4 +1,6 @@
 import { Metadata } from 'next';
+
+import { buildCacheTag } from '@/lib/cacheTags';
 import SellerCatalogPage from './SellerCatalogPage';
 
 type Props = {
@@ -13,8 +15,9 @@ export async function generateMetadata(
   const API_URL = process.env.NEXT_PUBLIC_API_URL || process.env.REACT_APP_BACKEND_URL || '';
   
   try {
+    const tags = [buildCacheTag('sellerSlug', slug)].filter((t): t is string => t !== null);
     const response = await fetch(`${API_URL}/api/seller-catalog/${slug}`, {
-      next: { revalidate: 3600 } // Revalidate every hour
+      next: { revalidate: 3600, tags }, // Revalidate every hour, or on sellerSlug tag
     });
     
     if (!response.ok) {

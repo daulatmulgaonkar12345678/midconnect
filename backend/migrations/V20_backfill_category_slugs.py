@@ -1476,6 +1476,23 @@ async def do_rollback(db, backup_path: str) -> int:
 # is accepted when its slug is valid and unique.
 
 
+def api_projection_problems(rows) -> list:
+    """API-compatibility check. Mirrors GET /api/categories, which projects
+    `slug` from the category document unchanged. Pure: no database access.
+    Each row must expose a non-empty string slug in the URL slug format so the
+    API response carries usable slugs for every category it returns."""
+    problems = []
+    for row in rows:
+        slug = row.get("slug")
+        if not isinstance(slug, str) or slug.strip() == "" \
+                or not SLUG_FORMAT_RE.fullmatch(slug):
+            problems.append(
+                f"{row.get('_id')}: /api/categories would return slug {slug!r}, "
+                "which is not a usable slug"
+            )
+    return problems
+
+
 def evaluate_post_migration(rows, index_info) -> dict:
     """Post-migration verification logic. Pure: no database access.
 
@@ -1520,6 +1537,8 @@ def evaluate_post_migration(rows, index_info) -> dict:
     for slug in expected_missing:
         failures.append(f"required public category slug {slug!r} is not held by any category")
     valid_count = len(rows) - invalid_count
+    api_problems = api_projection_problems(rows)
+    failures.extend(f"API slug check: {p}" for p in api_problems)
     actual_name, actual_info, index_problems = find_slug_index(index_info)
     if actual_name is None and not index_problems:
         failures.append(
@@ -1546,6 +1565,7 @@ def evaluate_post_migration(rows, index_info) -> dict:
         "expected_missing": expected_missing,
         "unexpected": unexpected,
         "index_status": index_status,
+        "api_problem_count": len(api_problems),
     }
 
 
@@ -1570,6 +1590,7 @@ def report_post_migration(report) -> None:
     print(f"  duplicate slug count: {report['duplicate_count']}")
     print(f"  missing or invalid slug count: {report['invalid_count']}")
     print(f"  unique sparse index {INDEX_NAME!r}: {report['index_status']}")
+    print(f"  API slug projection problems: {report.get('api_problem_count', 0)}")
     print("  slug mapping report:")
     for item in sorted(report["mapping"], key=lambda m: str(m["name"])):
         print(f"    {item['name']!r} -> {item['slug']!r}  (_id={item['_id']})")

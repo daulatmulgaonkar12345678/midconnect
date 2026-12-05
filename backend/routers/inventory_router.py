@@ -8,6 +8,7 @@ from typing import Optional, List
 from datetime import datetime, timezone
 from bson import ObjectId
 import logging
+from services.seo_refresh_queue import enqueue_for_listing
 
 from models.business_tools import (
     InventoryUpdate, InventoryLogCreate, InventoryLogResponse,
@@ -260,6 +261,8 @@ def init_inventory_router(db, verify_token_func, activity_log_service=None, comp
             update_fields["description"] = data.description
         
         await db.sellerListings.update_one({"_id": listing_oid}, {"$set": update_fields})
+        # SEO: price/stock/status edits change the public listing data.
+        await enqueue_for_listing(db, listing_oid, "listing_inventory_updated")
         
         # If this is a composite listing and selling_price changed, sync to composite_products
         if listing.get("productType") == "composite" and data.selling_price is not None:
@@ -361,6 +364,7 @@ def init_inventory_router(db, verify_token_func, activity_log_service=None, comp
             {"_id": listing_oid},
             {"$set": {"stock": new_stock, "updatedAt": now}}
         )
+        await enqueue_for_listing(db, listing_oid, "listing_stock_changed")
         
         # Get product name for log
         product = await db.products.find_one({"_id": listing["productId"]})

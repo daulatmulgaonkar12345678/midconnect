@@ -187,21 +187,40 @@ class SellerGovernanceService:
         """
         now = datetime.now(timezone.utc)
         
-        # Update seller status
+        # One update_one, as an aggregation pipeline so the prior sellerStatus is
+        # captured atomically from the same document it is replaced in.
+        #  - Already suspended: keep the saved prior status (never overwrite it).
+        #  - sellerStatus missing/null: store nothing (no default is invented).
+        #  - Otherwise: store the exact current sellerStatus.
+        # A banned seller is not eligible for suspension (it would become unsuspendable).
         result = await self.db.users.update_one(
-            {"_id": seller_id, "roles": "seller"},
-            {"$set": {
+            {
+                "_id": seller_id,
+                "roles": "seller",
+                "sellerStatus": {"$ne": SellerStatus.BANNED},
+            },
+            [{"$set": {
+                "sellerStatusBeforeSuspension": {"$cond": [
+                    {"$eq": ["$sellerStatus", "suspended"]},
+                    "$sellerStatusBeforeSuspension",
+                    {"$cond": [
+                        {"$in": [{"$type": "$sellerStatus"}, ["missing", "null"]]},
+                        "$$REMOVE",
+                        "$sellerStatus",
+                    ]},
+                ]},
+                "sellerStatus": "suspended",
                 "status": SellerStatus.SUSPENDED,
-                "statusReason": reason,
+                "statusReason": {"$literal": reason},
                 "statusUpdatedAt": now,
                 "statusUpdatedBy": admin_id,
-                "suspensionDuration": duration,
-                "suspensionNotes": notes
-            }}
+                "suspensionDuration": {"$literal": duration},
+                "suspensionNotes": {"$literal": notes},
+            }}]
         )
         
         if result.modified_count == 0:
-            return {"success": False, "message": "Seller not found or already suspended"}
+            return {"success": False, "message": "Seller not found, banned, or no change applied"}
         
         # Hide all seller listings
         await self.db.sellerListings.update_many(
@@ -212,6 +231,9 @@ class SellerGovernanceService:
                 "hiddenAt": now
             }}
         )
+        # SEO: hidden listings must drop out of product pages and offers.
+        from services.seo_refresh_queue import enqueue_for_seller
+        await enqueue_for_seller(self.db, seller_id, "seller_suspended")
         
         # Log audit
         from services.admin_audit_service import AdminAuditService, AuditAction
@@ -253,15 +275,35 @@ class SellerGovernanceService:
         """
         now = datetime.now(timezone.utc)
         
+        # Filter: only a seller that is currently suspended (legacy status) and not
+        # banned. A repeated or invalid unsuspend matches nothing and changes nothing.
+        # One update_one, as a pipeline: when sellerStatus is "suspended" it is restored
+        # to the exact saved value, or removed if no prior value was saved (never
+        # defaulted to active/approved). The saved field is then cleared.
         result = await self.db.users.update_one(
-            {"_id": seller_id, "status": SellerStatus.SUSPENDED},
-            {"$set": {
+            {
+                "_id": seller_id,
+                "roles": "seller",
+                "status": SellerStatus.SUSPENDED,
+                "sellerStatus": {"$ne": SellerStatus.BANNED},
+            },
+            [{"$set": {
+                "sellerStatus": {"$cond": [
+                    {"$eq": ["$sellerStatus", "suspended"]},
+                    {"$cond": [
+                        {"$in": [{"$type": "$sellerStatusBeforeSuspension"}, ["missing", "null"]]},
+                        "$$REMOVE",
+                        "$sellerStatusBeforeSuspension",
+                    ]},
+                    "$sellerStatus",
+                ]},
+                "sellerStatusBeforeSuspension": "$$REMOVE",
                 "status": SellerStatus.ACTIVE,
                 "statusReason": None,
                 "statusUpdatedAt": now,
                 "statusUpdatedBy": admin_id,
-                "unsuspensionNotes": notes
-            }}
+                "unsuspensionNotes": {"$literal": notes},
+            }}]
         )
         
         if result.modified_count == 0:
@@ -278,6 +320,10 @@ class SellerGovernanceService:
             details={"notes": notes}
         )
         
+        # SEO: eligibility is restored; re-evaluate the seller's products.
+        from services.seo_refresh_queue import enqueue_for_seller
+        await enqueue_for_seller(self.db, seller_id, "seller_unsuspended")
+
         logger.info(f"Seller {seller_id} unsuspended by admin {admin_id}")
         
         return {
@@ -285,6 +331,62 @@ class SellerGovernanceService:
             "message": "Seller unsuspended. Listings must be manually restored.",
             "sellerId": str(seller_id),
             "status": SellerStatus.ACTIVE
+        }
+    
+    async def ban_seller(
+        self,
+        seller_id: ObjectId,
+        admin_id: ObjectId,
+        reason: str,
+        notes: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Ban a seller (service layer only; no route).
+
+        Writes sellerStatus and legacy status together in one update_one.
+        A repeated ban matches nothing and changes nothing.
+        Publication eligibility is revoked by the central policy, which requires
+        sellerStatus in the publishable allowlist.
+        """
+        now = datetime.now(timezone.utc)
+        
+        result = await self.db.users.update_one(
+            {"_id": seller_id, "roles": "seller", "sellerStatus": {"$ne": SellerStatus.BANNED}},
+            {"$set": {
+                "sellerStatus": SellerStatus.BANNED,
+                "status": SellerStatus.BANNED,
+                "statusReason": reason,
+                "statusUpdatedAt": now,
+                "statusUpdatedBy": admin_id,
+                "banNotes": notes
+            }}
+        )
+        
+        if result.modified_count == 0:
+            return {"success": False, "message": "Seller not found or already banned"}
+        
+        # Log audit
+        from services.admin_audit_service import AdminAuditService, AuditAction
+        audit = AdminAuditService(self.db)
+        await audit.log(
+            admin_id=admin_id,
+            action=AuditAction.SELLER_BAN,
+            target_type="seller",
+            target_id=seller_id,
+            details={"reason": reason, "notes": notes}
+        )
+        
+        # SEO: eligibility changed; re-evaluate the seller's products.
+        from services.seo_refresh_queue import enqueue_for_seller
+        await enqueue_for_seller(self.db, seller_id, "seller_banned")
+        
+        logger.info(f"Seller {seller_id} banned by admin {admin_id}: {reason}")
+        
+        return {
+            "success": True,
+            "message": "Seller banned",
+            "sellerId": str(seller_id),
+            "status": SellerStatus.BANNED
         }
     
     async def warn_seller(

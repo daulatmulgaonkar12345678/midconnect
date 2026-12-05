@@ -38,6 +38,8 @@ import logging
 
 from guards.enterprise_listing_guard import enterprise_guard
 from services.seller_location_service import create_seller_location_service
+from services.seo_refresh_queue import enqueue_for_listing as _enqueue_seo_for_listing
+from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_for_product
 
 logger = logging.getLogger("b2b_seller")
 
@@ -551,6 +553,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             "variantId": variant_oid,
             "categoryId": category_oid,
             "status": "draft",
+            # Canonical is_active mirrors status; isActive is kept for existing readers.
+            "is_active": False,
             "isActive": False,
             "sellerRole": data.sellerRole,
             "description": data.description,
@@ -599,6 +603,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         }
         
         await db.sellerListings.insert_one(listing_doc)
+        await _enqueue_seo_for_listing(db, listing_doc["_id"], "listing_created")
         logger.info(f"Seller {seller['email']} created listing for variant: {variant['_id']} [ENTERPRISE VALIDATED]")
         
         return success_response({
@@ -656,6 +661,36 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             "pages": (total + limit - 1) // limit if total > 0 else 1
         })
     
+    @router.get("/listings/{listing_id}/seo-status")
+    async def get_listing_seo_status(
+        listing_id: str,
+        seller: dict = Depends(require_verified_seller)
+    ):
+        """Seller-safe SEO processing status and publication explanation for one listing.
+
+        Ownership: the listing must belong to the caller (sellerId match). Another
+        seller's listing returns the same 404 as a missing one, so existence is not
+        revealed. Read-only: this route never sets SEO approval.
+        """
+        from services.seo_status_service import load_product_status_inputs, seller_view
+        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+
+        try:
+            listing_oid = ObjectId(listing_id)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid listing ID")
+
+        listing = await db.sellerListings.find_one({"_id": listing_oid, "sellerId": seller_oid})
+        if not listing or listing.get("productId") is None:
+            raise HTTPException(status_code=404, detail="Listing not found")
+
+        product, job, category = await load_product_status_inputs(db, listing["productId"])
+        if product is None:
+            raise HTTPException(status_code=404, detail="Listing not found")
+
+        seller_doc = await db.users.find_one({"_id": seller_oid}, {"gst": 1, "sellerStatus": 1, "isBanned": 1, "isSuspended": 1})
+        return success_response(seller_view(product, job, listing, seller_doc, category))
+
     @router.get("/listings/{listing_id}")
     async def get_listing(
         listing_id: str,
@@ -881,9 +916,11 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
                 if not listing.get("publishedAt"):
                     update_data["publishedAt"] = now
             update_data["status"] = data.status
+            update_data["is_active"] = data.status == "active"
             update_data["isActive"] = data.status == "active"
         
         await db.sellerListings.update_one({"_id": listing_oid}, {"$set": update_data})
+        await _enqueue_seo_for_listing(db, listing_oid, "listing_updated")
         updated = await db.sellerListings.find_one({"_id": listing_oid})
         
         response = {"message": "Listing updated", "listing": updated}
@@ -925,6 +962,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             {"_id": listing_oid},
             {"$set": {"pricingTiers": new_tiers, "updatedAt": now}}
         )
+        await _enqueue_seo_for_listing(db, listing_oid, "listing_price_changed")
         
         return {"message": "Pricing updated", "pricingTiers": new_tiers, "lastUpdated": now.isoformat()}
     
@@ -971,6 +1009,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             {"_id": listing_oid},
             {"$set": update_fields}
         )
+        await _enqueue_seo_for_listing(db, listing_oid, "listing_updated")
         
         logger.info(f"Seller {seller['email']} updated rate/kg: {old_rate} -> {data.rate_per_kg} for listing {listing_id}")
         
@@ -994,11 +1033,9 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             gst = seller.get("gst", {})
             raise HTTPException(status_code=403, detail=f"GST verification required. Status: {gst.get('status', 'pending')}")
         
-        account_status = seller.get("sellerStatus", "active")
-        if account_status == "banned":
-            raise HTTPException(status_code=403, detail="Seller account is banned")
-        if account_status == "suspended":
-            raise HTTPException(status_code=403, detail="Seller account is suspended")
+        account_status = seller.get("sellerStatus")
+        if account_status not in ("active", "approved"):
+            raise HTTPException(status_code=403, detail="Seller account is not active")
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -1017,8 +1054,9 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         now = datetime.now(timezone.utc)
         await db.sellerListings.update_one(
             {"_id": listing_oid},
-            {"$set": {"status": "active", "isActive": True, "publishedAt": now, "updatedAt": now}}
+            {"$set": {"status": "active", "is_active": True, "isActive": True, "publishedAt": now, "updatedAt": now}}
         )
+        await _enqueue_seo_for_listing(db, listing_oid, "listing_activated")
         
         # Update activeSellerCities count
         try:
@@ -1071,8 +1109,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller_status = get_seller_status(seller)
         gst = seller.get("gst", {})
         gst_verified = seller_status["gstVerified"]
-        account_status = seller.get("sellerStatus", "active")
-        account_active = account_status not in ["banned", "suspended"]
+        account_status = seller.get("sellerStatus")
+        account_active = account_status in ("active", "approved")
         can_publish = is_complete and gst_verified and account_active
         
         return {
@@ -1107,8 +1145,9 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         now = datetime.now(timezone.utc)
         await db.sellerListings.update_one(
             {"_id": listing_oid},
-            {"$set": {"status": "paused", "isActive": False, "updatedAt": now}}
+            {"$set": {"status": "paused", "is_active": False, "isActive": False, "updatedAt": now}}
         )
+        await _enqueue_seo_for_listing(db, listing_oid, "listing_deactivated")
         
         return {"message": "Listing paused", "status": "paused"}
     
@@ -1129,16 +1168,25 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         listing = await db.sellerListings.find_one({"_id": listing_oid, "sellerId": seller_oid})
         if not listing:
             raise HTTPException(status_code=404, detail="Listing not found")
+        # Capture the product ID before the write: after a hard delete the listing
+        # no longer exists, so enqueue_for_listing() could not resolve it.
+        product_id = listing.get("productId")
         
+        # Write first; queue the SEO refresh only after the marketplace write succeeds.
+        # Both writes are scoped to the seller so ownership is enforced at the write too.
         if hardDelete:
-            await db.sellerListings.delete_one({"_id": listing_oid})
+            result = await db.sellerListings.delete_one({"_id": listing_oid, "sellerId": seller_oid})
+            if result.deleted_count == 1:
+                await _enqueue_seo_for_product(db, product_id, "listing_removed")
             return {"message": "Listing permanently deleted"}
         else:
             now = datetime.now(timezone.utc)
-            await db.sellerListings.update_one(
-                {"_id": listing_oid},
-                {"$set": {"status": "archived", "isActive": False, "updatedAt": now}}
+            result = await db.sellerListings.update_one(
+                {"_id": listing_oid, "sellerId": seller_oid},
+                {"$set": {"status": "archived", "is_active": False, "isActive": False, "updatedAt": now}}
             )
+            if result.modified_count == 1:
+                await _enqueue_seo_for_product(db, product_id, "listing_removed")
             return {"message": "Listing archived", "status": "archived"}
     
     # ==================== DASHBOARD & STATS ====================

@@ -146,6 +146,10 @@ import uuid  # noqa: E402
 
 from migrations.V20_backfill_category_slugs import INDEX_NAME  # noqa: E402
 
+_TESTS = os.path.join(_BACKEND, "tests")
+sys.path.insert(0, _TESTS)
+from phase1_db_guard import validate_test_target  # noqa: E402
+
 URL = os.getenv("PHASE1_TEST_MONGO_URL")
 DB_NAME = os.getenv("PHASE1_TEST_DB_NAME")
 
@@ -173,9 +177,12 @@ def test_legacy_slugs_changed_after_v20_is_a_conflict_and_never_overwritten(tmp_
     v20_legacy = ["before-v20"]
     concurrent = ["before-v20", "added-after-v20"]
 
+    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso_name)
+
     async def go():
         client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-        db = client[DB_NAME]
+        db = client[iso_name]
         try:
             await db.categories.insert_one({
                 "_id": doc_id, "tag": tag, "name": f"Exact {tag}",
@@ -202,12 +209,10 @@ def test_legacy_slugs_changed_after_v20_is_a_conflict_and_never_overwritten(tmp_
             doc = await db.categories.find_one({"_id": doc_id})
             return rc, doc
         finally:
-            await db.categories.delete_many({"tag": tag})
             try:
-                await db.categories.drop_index(INDEX_NAME)
-            except Exception:
-                pass
-            client.close()
+                await client.drop_database(iso_name)
+            finally:
+                client.close()
 
     rc, doc = _db_run(go())
     assert rc == 2, "a legacySlugs change after V20 is a preflight conflict (exit 2)"

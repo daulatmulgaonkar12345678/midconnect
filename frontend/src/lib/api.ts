@@ -1166,6 +1166,33 @@ export const getSellerListing = (
 ): Promise<{ listing: SellerListing; specTemplate?: B2BSpecTemplate | null }> =>
   fetchWithAuth(`/seller/listings/${encodeURIComponent(listingId)}`, token);
 
+// Seller-safe SEO processing status and publication explanation. Read-only:
+// there is no call that sets SEO approval from the frontend.
+export type SellerSeoState = 'PENDING' | 'PROCESSING' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'STALE';
+
+export type PublicationBlockerArea = 'PRODUCT' | 'SEO' | 'CATEGORY' | 'LISTING' | 'GST' | 'SELLER';
+
+export interface SellerSeoStatus {
+  productId: string;
+  seoState: SellerSeoState;
+  seoValidationStatus: string | null;
+  seoValidationErrors: string[];
+  lastProcessedAt: string | null;
+  needsRegeneration: boolean;
+  lastFailureMessage: string | null;
+  publication: {
+    eligible: boolean;
+    explanation: string;
+    blockers: { area: PublicationBlockerArea; message: string }[];
+  };
+}
+
+export const getSellerListingSeoStatus = (
+  token: string,
+  listingId: string
+): Promise<SellerSeoStatus> =>
+  fetchWithAuth(`/seller/listings/${encodeURIComponent(listingId)}/seo-status`, token);
+
 export interface ListingCreatePayload {
   productId: string;
   manufacturerId?: string;  // Phase 2: Dropdown selection (no free text)

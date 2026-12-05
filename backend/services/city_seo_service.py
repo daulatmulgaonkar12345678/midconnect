@@ -18,6 +18,9 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 from bson import ObjectId
 
+from services.seller_city import normalize_city as canonical_city, seller_city_expr
+from services.publication_eligibility import PUBLISHABLE_SELLER_STATUSES, publishable_seller_match
+
 logger = logging.getLogger("city_seo_service")
 
 
@@ -100,15 +103,13 @@ class CitySEOService:
             {"$match": {
                 "seller.accountStatus": {"$ne": "deleted"},
                 "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$nin": ["suspended", "banned"]},
+                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
+                # Central policy: GST verified, not suspended/banned (fail closed).
+                **publishable_seller_match("seller"),
             }},
-            {"$match": {
-                "$or": [
-                    {"city": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}},
-                    {"sellerCity": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}},
-                    {"seller.profile.city": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}}
-                ]
-            }},
+            # Canonical seller city (profile.city, top-level fallback).
+            {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
+            {"$match": {"_sellerCity": normalized_city}},
             {"$group": {"_id": "$sellerId"}},
             {"$count": "total"}
         ]
@@ -132,19 +133,24 @@ class CitySEOService:
         normalized_city = self.normalize_city(city)
         city_slug = self.generate_city_slug(city)
         
-        # Get product
+        # Get product (publication policy: SEO-approved, not deleted/deactivated)
+        from services.publication_eligibility import with_product_visibility
         product = await self.db.products.find_one(
-            {"slug": product_slug},
+            with_product_visibility({"slug": product_slug}),
             {
                 "_id": 1,
                 "name": 1,
                 "slug": 1,
                 "categoryId": 1,
                 "categoryName": 1,
+                "seoCategoryVersion": 1,
                 "seoTitle": 1,
                 "seoDescription": 1
             }
         )
+        from services.seo_category_events import product_is_category_current
+        if product is not None and not await product_is_category_current(self.db, product):
+            product = None
         
         if not product:
             return None
@@ -177,15 +183,12 @@ class CitySEOService:
             {"$match": {
                 "seller.accountStatus": {"$ne": "deleted"},
                 "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$nin": ["suspended", "banned"]},
+                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
+                # Central policy: GST verified, not suspended/banned (fail closed).
+                **publishable_seller_match("seller"),
             }},
-            {"$match": {
-                "$or": [
-                    {"city": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}},
-                    {"sellerCity": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}},
-                    {"seller.profile.city": {"$regex": f"^{re.escape(normalized_city)}$", "$options": "i"}}
-                ]
-            }},
+            {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
+            {"$match": {"_sellerCity": normalized_city}},
             {"$project": {
                 "_id": 1,
                 "sellerId": 1,
@@ -193,9 +196,11 @@ class CitySEOService:
                 "moq": 1,
                 "leadTime": 1,
                 "stock": 1,
+                "status": 1,
+                "currency": 1,
                 "images": {"$slice": ["$images", 2]},
-                "companyName": {"$ifNull": ["$seller.profile.businessName", "Verified Seller"]},
-                "city": {"$ifNull": ["$city", {"$ifNull": ["$sellerCity", "$seller.profile.city"]}]},
+                "companyName": {"$ifNull": ["$seller.profile.businessName", None]},
+                "city": "$_sellerCity",
                 "badgeType": {"$ifNull": ["$seller.badgeType", "none"]},
                 "listingId": {"$toString": "$_id"}
             }},
@@ -294,7 +299,7 @@ class CitySEOService:
             if nearby:
                 signal_block += f"**Nearby cities also served from {city_title}:** {', '.join(nearby)}.\n\n"
             signal_block += (
-                f"Compare listings from verified sellers, review prices and MOQs, and request "
+                f"Compare listings from sellers, review prices and MOQs, and request "
                 f"quotations for {product_name} in {city_title} on UdyogConnect.\n"
             )
             seo_content += signal_block
@@ -398,10 +403,14 @@ class CitySEOService:
             {"$match": {
                 "seller.accountStatus": {"$ne": "deleted"},
                 "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$nin": ["suspended", "banned"]},
+                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
+                # Central policy: GST verified, not suspended/banned (fail closed).
+                **publishable_seller_match("seller"),
             }},
+            # Canonical seller city: profile.city, top-level city fallback, normalized.
+            {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
             {"$group": {
-                "_id": {"$toLower": {"$ifNull": ["$seller.profile.city", "other"]}},
+                "_id": {"$cond": [{"$eq": ["$_sellerCity", ""]}, "other", "$_sellerCity"]},
                 "sellerIds": {"$addToSet": "$sellerId"},
                 "minPrice": {"$min": {"$arrayElemAt": ["$pricingTiers.pricePerUnit", 0]}}
             }},
@@ -447,7 +456,7 @@ class CitySEOService:
         
         content = f"""# {product_name} Suppliers in {city_title}
 
-Looking for reliable {product_name} suppliers in {city_title}? UdyogConnect connects you with {seller_count} verified manufacturers, dealers, and distributors offering {product_name} in {city_title} and surrounding areas. Get competitive pricing, fast local delivery, and trusted quality from pre-verified sellers.
+Looking for reliable {product_name} suppliers in {city_title}? UdyogConnect connects you with {seller_count} sellers offering {product_name} in {city_title} and surrounding areas. Compare listed prices, MOQs and lead times directly with each seller.
 
 ## {product_name} Price in {city_title}
 
@@ -468,7 +477,7 @@ Sourcing {product_name} from local suppliers in {city_title} offers several adva
 1. **Faster Delivery**: Local warehouses and manufacturing units mean reduced transit time — often same-day or next-day delivery within {city_title}
 2. **Lower Logistics Cost**: Proximity reduces freight charges, especially for bulk industrial orders
 3. **After-Sales Support**: On-site service, maintenance support, and easy returns from nearby suppliers
-4. **Competitive Pricing**: {seller_count} verified suppliers competing for your business ensures the best rates
+4. **Competitive Pricing**: {seller_count} suppliers competing for your business helps you compare rates
 5. **Quality Inspection**: Visit supplier premises for physical quality checks before placing large orders
 
 ## {product_name} Applications in {city_title}
@@ -486,15 +495,15 @@ Sourcing {product_name} from local suppliers in {city_title} offers several adva
 
 Follow these steps to find the right {product_name} supplier in {city_title} through UdyogConnect:
 
-1. **Browse Sellers**: View {seller_count} verified {product_name} suppliers listed above
+1. **Browse Sellers**: View {seller_count} {product_name} suppliers listed above
 2. **Compare Offers**: Check prices, minimum order quantity (MOQ), lead times, and certifications
 3. **Request Quotations**: Send RFQ to multiple suppliers for competitive bidding
-4. **Verify & Order**: Check ratings, reviews, and GST verification status before placing your order
+4. **Verify & Order**: Check seller ratings, reviews and any GST details shown on each listing before placing your order
 5. **Get Delivery**: Enjoy fast local delivery from {city_title}-based suppliers
 
 ## About UdyogConnect B2B Marketplace
 
-UdyogConnect is India's trusted B2B platform for industrial procurement. All suppliers undergo strict verification including GST registration, business legitimacy, and quality checks. Whether you need {product_name} in {city_title} or any other industrial city, our network of verified sellers ensures reliable sourcing with price transparency.
+UdyogConnect is a B2B marketplace for industrial procurement. Listings show each seller's prices, MOQs and availability as they are published. Whether you need {product_name} in {city_title} or any other industrial city, you can compare listed offers on UdyogConnect.
 
 Start sourcing {product_name} from {city_title} suppliers today — compare quotes and place your order on UdyogConnect!
 """
@@ -523,13 +532,12 @@ Start sourcing {product_name} from {city_title} suppliers today — compare quot
             "@type": "Product",
             "name": f"{product_name} in {city_title}",
             "description": (
-                f"Buy {product_name} from {seller_count} verified "
+                f"Buy {product_name} from {seller_count} "
                 f"{'supplier' if seller_count == 1 else 'suppliers'} in {city_title}. "
                 f"Compare prices and get quotes on UdyogConnect."
             )[:500],
             "url": city_page_url,
             "category": category_name or "Industrial Products",
-            "brand": {"@type": "Brand", "name": "Various Manufacturers"},
             "areaServed": {
                 "@type": "City",
                 "name": city_title,
@@ -537,43 +545,15 @@ Start sourcing {product_name} from {city_title} suppliers today — compare quot
             },
         }
 
-        if min_price and max_price and max_price > min_price and seller_count > 1:
-            product_schema["offers"] = {
-                "@type": "AggregateOffer",
-                "priceCurrency": "INR",
-                "lowPrice": round(float(min_price), 2),
-                "highPrice": round(float(max_price), 2),
-                "offerCount": seller_count,
-                "availability": "https://schema.org/InStock",
-                "eligibleRegion": {"@type": "City", "name": city_title},
-                "seller": {
-                    "@type": "Organization",
-                    "name": f"Verified Suppliers on UdyogConnect ({city_title})"
-                },
-            }
-        elif min_price:
-            product_schema["offers"] = {
-                "@type": "Offer",
-                "priceCurrency": "INR",
-                "price": round(float(min_price), 2),
-                "availability": "https://schema.org/InStock",
-                "eligibleRegion": {"@type": "City", "name": city_title},
-                "seller": {
-                    "@type": "Organization",
-                    "name": (sellers[0].get("companyName") if sellers else "Verified Supplier"),
-                },
-            }
-        else:
-            product_schema["offers"] = {
-                "@type": "Offer",
-                "priceCurrency": "INR",
-                "availability": "https://schema.org/InStock",
-                "priceSpecification": {
-                    "@type": "PriceSpecification",
-                    "price": "Request Quote",
-                    "priceCurrency": "INR",
-                },
-            }
+        # Offers come from the shared product helpers (seo_service): only
+        # status == "active" listings are offered, availability is derived per
+        # listing (zero stock -> OutOfStock, unknown -> omitted), and
+        # priceCurrency / lowPrice / highPrice are emitted only when every
+        # priced listing shares one stated currency. Nothing is assumed to be INR.
+        offerable = [s_ for s_ in sellers if s_.get("status") == "active"]
+        offers = _seo._build_offers(offerable)
+        if offers is not None:
+            product_schema["offers"] = offers
 
         # --- Breadcrumb ---
         breadcrumb_schema = {
@@ -602,7 +582,7 @@ Start sourcing {product_name} from {city_title} suppliers today — compare quot
                     "acceptedAnswer": {
                         "@type": "Answer",
                         "text": (
-                            f"You can buy {product_name} from {seller_count} verified "
+                            f"You can buy {product_name} from {seller_count} "
                             f"{'supplier' if seller_count == 1 else 'suppliers'} in "
                             f"{city_title} listed on UdyogConnect. Compare prices, check ratings, "
                             f"and request quotes directly."

@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
+import SeoStatusPanel from '@/components/seller/SeoStatusPanel';
 import { 
   getSellerListing,
   getCategorySpecTemplate,
@@ -760,6 +761,8 @@ export default function EditSellerListingPage() {
             </div>
           </div>
           
+          <SeoStatusPanel token={token} listingId={listingId} />
+
           {/* Progress Steps */}
           <div className="flex items-center gap-2 mt-4">
             {[

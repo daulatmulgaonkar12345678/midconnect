@@ -24,6 +24,8 @@ from bson import ObjectId
 from pydantic import BaseModel, Field
 import logging
 
+from services.seo_refresh_queue import enqueue_for_listing
+
 logger = logging.getLogger(__name__)
 
 # Limits (structural only — plan-based limits in config/plan_features.py)
@@ -933,6 +935,10 @@ def init_automation_router(db, verify_token_func):
                 {"_id": listing["_id"]},
                 {"$set": {update_field: new_val, "updatedAt": datetime.now(timezone.utc)}}
             )
+            # SEO: stock/quantity changes on a live listing alter public stock data.
+            # minStock/reorderPoint are private operational fields; only refresh for public-facing stock.
+            if update_field in ("stock", "quantity"):
+                await enqueue_for_listing(db, listing["_id"], "automation_stock_changed")
         else:
             raise Exception(f"System module '{module}' not yet supported for updates.")
 

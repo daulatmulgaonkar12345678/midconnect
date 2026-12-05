@@ -20,11 +20,33 @@ Endpoints:
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from services.seo_refresh_queue import enqueue_for_seller
 from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 from bson import ObjectId
 from typing import Optional
 import logging
+
+
+async def promote_pending_seller(db, seller_oid, now) -> int:
+    """
+    Promote a GST-verified seller from sellerStatus "pending" to "approved".
+
+    Only a seller still in "pending" with gst.verified True is matched. Suspended,
+    banned, rejected, missing-status or unverified sellers match nothing, so a
+    retry after a partial failure can never reinstate or approve a blocked seller.
+    Returns the number of sellers promoted (0 or 1).
+    """
+    result = await db.users.update_one(
+        {
+            "_id": seller_oid,
+            "roles": "seller",
+            "sellerStatus": "pending",
+            "gst.verified": True,
+        },
+        {"$set": {"sellerStatus": "approved", "updatedAt": now}},
+    )
+    return result.modified_count
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +309,7 @@ def create_admin_governance_router(db, require_admin):
         
         now = datetime.now(timezone.utc)
         
-        # Update GST status
+        # Update GST status (unchanged semantics: any seller role may be (re)verified).
         result = await db.users.update_one(
             {"_id": seller_oid, "roles": "seller"},
             {"$set": {
@@ -301,6 +323,14 @@ def create_admin_governance_router(db, require_admin):
         
         if result.modified_count == 0:
             raise HTTPException(status_code=404, detail="Seller not found or already verified")
+
+        # Authoritative approval transition. Promote sellerStatus only when it is still
+        # pending. Suspended, banned, rejected or missing-status sellers are not matched.
+        # Idempotent: a retry after a partial failure re-runs the same conditional write.
+        await promote_pending_seller(db, seller_oid, now)
+        # SEO: seller eligibility depends on gst.verified === true, so every
+        # product this seller lists must be re-evaluated.
+        await enqueue_for_seller(db, seller_oid, "gst_verified")
         
         # Log audit
         audit = AdminAuditService(db)
@@ -349,6 +379,8 @@ def create_admin_governance_router(db, require_admin):
         
         if result.modified_count == 0:
             raise HTTPException(status_code=404, detail="Seller not found")
+        # SEO: rejection makes the seller ineligible; re-evaluate its products.
+        await enqueue_for_seller(db, seller_oid, "gst_rejected")
         
         # Log audit
         audit = AdminAuditService(db)

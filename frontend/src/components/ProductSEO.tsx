@@ -75,7 +75,6 @@ export function ProductJsonLd({ slug }: ProductJsonLdProps) {
     "@type": "Organization",
     "name": "UdyogConnect",
     "url": SITE_URL,
-    "logo": `${SITE_URL}/logo.png`,
     "description": "India's trusted B2B marketplace for industrial products",
     "address": {
       "@type": "PostalAddress",

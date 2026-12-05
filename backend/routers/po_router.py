@@ -8,6 +8,7 @@ from fastapi.responses import Response
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from bson import ObjectId
+from services.seo_refresh_queue import enqueue_for_listing
 from pydantic import BaseModel, Field
 import logging
 import urllib.parse
@@ -443,6 +444,7 @@ def init_po_router(db, verify_token_func, activity_log_service=None):
                 {"_id": listing_oid},
                 {"$set": {"stock": new_stock, "updatedAt": now}}
             )
+            await enqueue_for_listing(db, listing_oid, "listing_stock_changed")
 
             # Get product name
             product = await db.products.find_one({"_id": listing.get("productId")})

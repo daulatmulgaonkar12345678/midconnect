@@ -461,6 +461,11 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
         if result.matched_count == 0:
             raise HTTPException(status_code=404, detail="Product not found")
         
+        # Queue SEO refresh: product_type drives product page behaviour and
+        # listing visibility. Never fails the write.
+        from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_product
+        await _enqueue_seo_product(db, product_oid, "product_type_updated")
+        
         logger.info(f"Product {product_id} type updated to: {data.product_type}")
         return {"message": f"Product type updated to {data.product_type}"}
     

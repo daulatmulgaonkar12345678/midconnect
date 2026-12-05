@@ -444,8 +444,11 @@ def create_enterprise_search_router(db, require_auth=None):
             
             # 1. Product name matches (from products collection)
             product_regex = {"$regex": search_q, "$options": "i"}
+            # Central publication policy: SEO approved, not deleted/deactivated,
+            # and at least one eligible active seller listing.
+            from services.publication_eligibility import public_product_query
             products = await db.products.find(
-                {"name": product_regex, "isActive": True},
+                await public_product_query(db, {"name": product_regex}),
                 {"name": 1, "categoryName": 1}
             ).limit(5).to_list(5)
             
@@ -460,6 +463,8 @@ def create_enterprise_search_router(db, require_auth=None):
             # 2. Also search sellerListings for actual products being sold
             if len(suggestions) < limit:
                 # Search by productName in sellerListings
+                from services.publication_eligibility import publishable_seller_match, product_visibility_stage
+                from services.seo_category_events import category_version_lookup_stages
                 listings = await db.sellerListings.aggregate([
                     {"$match": {
                         "isActive": True,
@@ -469,6 +474,15 @@ def create_enterprise_search_router(db, require_auth=None):
                             {"searchableText": {"$regex": search_q, "$options": "i"}}
                         ]
                     }},
+                    # Eligible seller (GST verified, not suspended/banned).
+                    {"$lookup": {"from": "users", "localField": "sellerId", "foreignField": "_id", "as": "seller"}},
+                    {"$unwind": "$seller"},
+                    {"$match": publishable_seller_match("seller")},
+                    # Public product: SEO approved, not deleted/deactivated.
+                    {"$lookup": {"from": "products", "localField": "productId", "foreignField": "_id", "as": "product_info"}},
+                    {"$unwind": "$product_info"},
+                    product_visibility_stage("product_info"),
+                    *category_version_lookup_stages("product_info"),
                     {"$group": {"_id": "$productName"}},
                     {"$limit": 5}
                 ]).to_list(5)

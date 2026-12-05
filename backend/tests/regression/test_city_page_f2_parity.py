@@ -48,6 +48,7 @@ class Seed:
         self.slug_p = f"{self.tag}-widget"
         self.slug_q = f"{self.tag}-ghost"
         self.product_p = ObjectId()
+        self.category_id = ObjectId()  # category with integer seoVersion 1 (publishable)
         self.product_q = ObjectId()
         self.seller_ok = ObjectId()   # eligible, 2 listings, one priced
         self.seller_banned = ObjectId()
@@ -57,6 +58,7 @@ class Seed:
         users = [
             {"_id": self.seller_ok, "role": "seller", "tag": self.tag,
              "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
+             "gst": {"verified": True},
              "profile": {"city": "Pune", "businessName": "Alpha Works"}},
             {"_id": self.seller_banned, "role": "seller", "tag": self.tag,
              "isActive": True, "accountStatus": "active", "sellerStatus": "banned",
@@ -67,9 +69,11 @@ class Seed:
         ]
         products = [
             {"_id": self.product_p, "tag": self.tag, "name": "F2 Widget",
-             "slug": self.slug_p, "isActive": True},
+             "slug": self.slug_p, "isActive": True, "seoValidationStatus": "APPROVED",
+             "categoryId": self.category_id, "seoCategoryVersion": 1},
             {"_id": self.product_q, "tag": self.tag, "name": "F2 Ghost",
-             "slug": self.slug_q, "isActive": True},
+             "slug": self.slug_q, "isActive": True, "seoValidationStatus": "APPROVED",
+             "categoryId": self.category_id, "seoCategoryVersion": 1},
         ]
 
         def listing(product_id, seller_id, priced=False):
@@ -91,11 +95,15 @@ class Seed:
 async def _scenario():
     seed = Seed()
     from motor.motor_asyncio import AsyncIOMotorClient
-    validate_test_target(URL, DB_NAME)
-    client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+
+    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso_name)
+    client = None
     try:
-        db = client[DB_NAME]
+        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+        db = client[iso_name]
         users, products, listings = seed.docs()
+        await db.categories.insert_one({"_id": seed.category_id, "name": "c", "seoVersion": 1})
         await db.users.insert_many(users)
         await db.products.insert_many(products)
         await db.sellerListings.insert_many(listings)
@@ -109,9 +117,17 @@ async def _scenario():
         elig_p_upper = await service.check_city_page_eligibility(seed.product_p, "PUNE")
         return seed, pairs, page_p, page_q, elig_p, elig_q, elig_p_upper
     finally:
-        for coll in ("users", "products", "sellerListings"):
-            await db[coll].delete_many({"tag": seed.tag})
-        client.close()
+        await _drop_iso(client, iso_name)
+
+
+async def _drop_iso(client, iso_name):
+    """Drop only this test's own database, then close the client; both steps always run."""
+    try:
+        if client is not None:
+            await client.drop_database(iso_name)
+    finally:
+        if client is not None:
+            client.close()
 
 
 def _pairs_for(pairs, slug):
@@ -153,11 +169,11 @@ def test_page_counts_and_faq_json_ld_quote_eligible_sellers():
 
     # FAQ JSON-LD quotes the same number the page displays.
     faq = page_p["seo"]["faqJsonLd"]["mainEntity"]
-    assert "1 verified supplier" in faq[0]["acceptedAnswer"]["text"]
-    assert "0 verified" not in faq[0]["acceptedAnswer"]["text"]
+    assert "1 supplier in" in faq[0]["acceptedAnswer"]["text"]
+    assert "0 supplier" not in faq[0]["acceptedAnswer"]["text"]
 
     # Product JSON-LD agrees with the page.
-    assert "1 verified supplier" in page_p["seo"]["jsonLd"]["description"]
+    assert "1 supplier in" in page_p["seo"]["jsonLd"]["description"]
     assert page_p["seo"]["jsonLd"]["offers"]["price"] == 100
 
 
@@ -166,17 +182,20 @@ def test_two_eligible_sellers_flip_suppliers_intent_and_counts():
     seed = Seed()
     # Rebuild the seed with one extra eligible seller sharing product P.
     from motor.motor_asyncio import AsyncIOMotorClient
-    validate_test_target(URL, DB_NAME)
 
     async def scenario():
-        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+        iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+        validate_test_target(URL, iso_name)
+        client = None
         try:
-            db = client[DB_NAME]
+            client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+            db = client[iso_name]
             seller_two = ObjectId()
             users, products, listings = seed.docs()
             users.append({
                 "_id": seller_two, "role": "seller", "tag": seed.tag,
                 "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
+                "gst": {"verified": True},
                 "profile": {"city": "Pune", "businessName": "Beta Traders"},
             })
             listings.append({
@@ -185,6 +204,7 @@ def test_two_eligible_sellers_flip_suppliers_intent_and_counts():
                 "city": CITY, "pricingTiers": [{"pricePerUnit": 150, "minQty": 1}],
                 "moq": 1,
             })
+            await db.categories.insert_one({"_id": seed.category_id, "name": "c", "seoVersion": 1})
             await db.users.insert_many(users)
             await db.products.insert_many(products)
             await db.sellerListings.insert_many(listings)
@@ -196,17 +216,15 @@ def test_two_eligible_sellers_flip_suppliers_intent_and_counts():
             elig = await service.check_city_page_eligibility(seed.product_p, CITY)
             return row, page, elig
         finally:
-            for coll in ("users", "products", "sellerListings"):
-                await db[coll].delete_many({"tag": seed.tag})
-            client.close()
+            await _drop_iso(client, iso_name)
 
     row, page, elig = asyncio.run(scenario())
     assert row["suppliersEligible"] is True   # 2 distinct eligible sellers
     assert row["cityEligible"] is True and elig[0] is True
     assert elig[1] == 2 and page["stats"]["sellerCount"] == 2
     faq = page["seo"]["faqJsonLd"]["mainEntity"]
-    assert "2 verified suppliers" in faq[0]["acceptedAnswer"]["text"]
-    assert "1 verified supplier" not in faq[0]["acceptedAnswer"]["text"]
+    assert "2 suppliers in" in faq[0]["acceptedAnswer"]["text"]
+    assert "1 supplier in" not in faq[0]["acceptedAnswer"]["text"]
 
 
 def test_city_payload_self_urls_use_apex_origin():

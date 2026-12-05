@@ -32,57 +32,83 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+async def _eligible_listing(db, tag, product_id, status="active"):
+    """Insert a GST-verified, unblocked seller and one listing for product_id."""
+    seller_id = ObjectId()
+    await db.users.insert_one({
+        "_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+        "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
+        "sellerStatus": "active",
+    })
+    await db.sellerListings.insert_one({
+        "tag": tag, "status": status, "isActive": status == "active",
+        "productId": product_id, "sellerId": seller_id, "city": "pune",
+    })
+
+
 def _product(tag, slug, **fields):
-    doc = {"_id": ObjectId(), "tag": tag, "name": "p", "slug": slug, "isActive": True}
+    # Publishable under the central policy: a category exists and the product's
+    # seoCategoryVersion matches its integer seoVersion (both 1 here).
+    doc = {"_id": ObjectId(), "tag": tag, "name": "p", "slug": slug, "isActive": True,
+           "seoValidationStatus": "APPROVED", "categoryId": _CATEGORY_ID,
+           "seoCategoryVersion": 1}
     doc.update(fields)
     return doc
 
 
+_CATEGORY_ID = ObjectId()
+
+
 async def _visible_slugs(build):
-    """Insert via build(db, tag); return the visible slugs for that tag. Always cleans up."""
+    """Insert via build(db, tag) into a unique database; return the visible slugs for that tag.
+
+    The database is dropped as a whole afterwards; the shared DB_NAME is never touched.
+    """
     from motor.motor_asyncio import AsyncIOMotorClient
 
-    validate_test_target(URL, DB_NAME)
-    client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-    db = client[DB_NAME]
+    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+    validate_test_target(URL, iso_name)
+    client = None
     tag = "smp-" + uuid.uuid4().hex[:8]
     try:
+        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+        db = client[iso_name]
+        await db.categories.insert_one({"_id": _CATEGORY_ID, "name": "c", "seoVersion": 1})
         await build(db, tag)
         rows = await fetch_sitemap_products(db, 1000)
         return [r["productSlug"] for r in rows if r["productSlug"].startswith(tag)], tag
     finally:
-        await db.products.delete_many({"tag": tag})
-        await db.sellerListings.delete_many({"tag": tag})
-        client.close()
+        try:
+            if client is not None:
+                await client.drop_database(iso_name)
+        finally:
+            if client is not None:
+                client.close()
 
 
-def test_active_product_without_listings_is_listed():
+def test_active_product_without_listings_is_not_listed():
     async def build(db, tag):
         await db.products.insert_one(_product(tag, f"{tag}-no-listings"))
 
     slugs, tag = _run(_visible_slugs(build))
-    assert slugs == [f"{tag}-no-listings"]
+    assert slugs == []
 
 
-def test_product_with_only_inactive_listings_is_listed():
+def test_product_with_only_inactive_listings_is_not_listed():
     async def build(db, tag):
         pid = ObjectId()
         await db.products.insert_one(_product(tag, f"{tag}-inactive-listings", _id=pid))
-        await db.sellerListings.insert_one({
-            "tag": tag, "status": "inactive", "productId": pid, "sellerId": ObjectId(), "city": "pune",
-        })
+        await _eligible_listing(db, tag, pid, status="inactive")
 
     slugs, tag = _run(_visible_slugs(build))
-    assert slugs == [f"{tag}-inactive-listings"]
+    assert slugs == []
 
 
 def test_product_with_eligible_listing_is_listed_once():
     async def build(db, tag):
         pid = ObjectId()
         await db.products.insert_one(_product(tag, f"{tag}-eligible", _id=pid))
-        await db.sellerListings.insert_one({
-            "tag": tag, "status": "active", "productId": pid, "sellerId": ObjectId(), "city": "pune",
-        })
+        await _eligible_listing(db, tag, pid)
 
     slugs, tag = _run(_visible_slugs(build))
     assert slugs == [f"{tag}-eligible"]
@@ -113,25 +139,33 @@ def test_non_canonical_slug_is_not_listed(bad_slug):
     from motor.motor_asyncio import AsyncIOMotorClient
 
     async def run():
-        validate_test_target(URL, DB_NAME)
-        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-        db = client[DB_NAME]
+        iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+        validate_test_target(URL, iso_name)
+        client = None
         tag = "smp-" + uuid.uuid4().hex[:8]
         try:
+            client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+            db = client[iso_name]
             await db.products.insert_one(_product(tag, bad_slug))
             # Compare against the FULL service output: no tag-based filtering of the result.
             rows = await fetch_sitemap_products(db, 1000)
             return [r["productSlug"] for r in rows if r["productSlug"] == bad_slug]
         finally:
-            await db.products.delete_many({"tag": tag})
-            client.close()
+            try:
+                if client is not None:
+                    await client.drop_database(iso_name)
+            finally:
+                if client is not None:
+                    client.close()
 
     assert _run(run()) == []
 
 
 def test_existing_eligible_product_slug_is_emitted_unchanged():
     async def build(db, tag):
-        await db.products.insert_one(_product(tag, f"{tag}-steel-pipe-1"))
+        pid = ObjectId()
+        await db.products.insert_one(_product(tag, f"{tag}-steel-pipe-1", _id=pid))
+        await _eligible_listing(db, tag, pid)
 
     slugs, tag = _run(_visible_slugs(build))
     assert slugs == [f"{tag}-steel-pipe-1"]
@@ -141,16 +175,26 @@ def test_overflow_raises_instead_of_truncating():
     from motor.motor_asyncio import AsyncIOMotorClient
 
     async def go():
-        validate_test_target(URL, DB_NAME)
-        client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
-        db = client[DB_NAME]
+        iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
+        validate_test_target(URL, iso_name)
+        client = None
         tag = "smp-" + uuid.uuid4().hex[:8]
         try:
-            await db.products.insert_many([_product(tag, f"{tag}-{i}") for i in range(3)])
+            client = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
+            db = client[iso_name]
+            await db.categories.insert_one({"_id": _CATEGORY_ID, "name": "c", "seoVersion": 1})
+            pids = [ObjectId() for _ in range(3)]
+            await db.products.insert_many([_product(tag, f"{tag}-{i}", _id=pids[i]) for i in range(3)])
+            for pid in pids:
+                await _eligible_listing(db, tag, pid)
             with pytest.raises(SitemapProductOverflowError):
                 await fetch_sitemap_products(db, 2)
         finally:
-            await db.products.delete_many({"tag": tag})
-            client.close()
+            try:
+                if client is not None:
+                    await client.drop_database(iso_name)
+            finally:
+                if client is not None:
+                    client.close()
 
     _run(go())

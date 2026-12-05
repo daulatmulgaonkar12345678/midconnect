@@ -11,7 +11,6 @@ are the regression guard for the isolation contract:
 """
 import ast
 import os
-import re
 import sys
 
 import pytest
@@ -66,21 +65,53 @@ def test_generated_names_are_unique_and_accepted():
         validate_test_target(LOOPBACK, name)
 
 
+def _reads_mongo_url(source):
+    """Return the 1-based line numbers where `source` READS MONGO_URL.
+
+    Flags: os.environ["MONGO_URL"] in a Load context, os.getenv("MONGO_URL"),
+    os.environ.get("MONGO_URL"). A Store assignment (os.environ[...] = value)
+    is not a read and is allowed.
+    """
+    hits = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            if (ast.unparse(node.value) == "os.environ"
+                    and isinstance(node.slice, ast.Constant)
+                    and node.slice.value == "MONGO_URL"):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (node.func.attr in ("getenv", "get")
+                    and ast.unparse(node.func.value) in ("os", "os.environ")
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "MONGO_URL"):
+                hits.append(node.lineno)
+    return sorted(hits)
+
+
 def test_no_test_reads_the_production_url_or_database_env():
-    """Tests must never use MONGO_URL. Only PHASE1_TEST_* may configure a DB."""
+    """Tests must never READ MONGO_URL. Only PHASE1_TEST_* may configure a DB."""
     here = os.path.dirname(os.path.abspath(__file__))
     offenders = []
     for fname in ("test_v20_post_verification.py", "test_category_slug_resolution.py",
                   "test_v20_exit_codes.py"):
         src = open(os.path.join(here, fname), encoding="utf-8").read()
-        # Tests may mention MONGO_URL only inside comments/docstrings or as the
-        # stub environment value that is never connected to; no code reads it.
-        for line in src.splitlines():
-            code = line.split("#", 1)[0]
-            if re.search(r"getenv\(\s*['\"]MONGO_URL['\"]", code) or \
-               re.search(r"environ\[\s*['\"]MONGO_URL['\"]", code):
-                offenders.append(f"{fname}: {line.strip()}")
+        for lineno in _reads_mongo_url(src):
+            offenders.append(f"{fname}:{lineno}")
     assert offenders == [], "tests must not read MONGO_URL: " + "; ".join(offenders)
+
+
+def test_scanner_flags_subscript_read():
+    assert _reads_mongo_url('import os\nx = os.environ["MONGO_URL"]\n') == [2]
+
+
+def test_scanner_flags_getenv_and_environ_get_reads():
+    assert _reads_mongo_url('import os\na = os.getenv("MONGO_URL")\n') == [2]
+    assert _reads_mongo_url('import os\nb = os.environ.get("MONGO_URL", "x")\n') == [2]
+
+
+def test_scanner_allows_store_assignment():
+    assert _reads_mongo_url('import os\nos.environ["MONGO_URL"] = "mongodb://127.0.0.1:27117/"\n') == []
 
 
 _ISO_EXPR = 'DB_NAME + "_" + uuid.uuid4().hex[:8]'

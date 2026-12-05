@@ -356,7 +356,24 @@ def create_reviews_router(db, get_current_user):
                 product = await db.products.find_one({"_id": product_oid})
             except Exception:
                 pass
+
+        # Central publication policy: the product must be publicly visible AND this
+        # listing's seller must be publishable (GST verified, not suspended/banned).
+        # Otherwise the same 404 as a missing listing, so the details cannot be read
+        # by direct id.
+        from services.publication_eligibility import product_is_publicly_visible, seller_is_publishable
+        if not product_is_publicly_visible(product):
+            raise HTTPException(status_code=404, detail="Seller listing not found")
+        from services.seo_category_events import product_is_category_current
+        if not await product_is_category_current(db, product):
+            raise HTTPException(status_code=404, detail="Seller listing not found")
+        if listing.get("status") != "active" or listing.get("isActive") is False:
+            raise HTTPException(status_code=404, detail="Seller listing not found")
         
+        seller_ref = await db.users.find_one({"_id": listing.get("sellerId")}) if listing.get("sellerId") else None
+        if not seller_is_publishable(seller_ref):
+            raise HTTPException(status_code=404, detail="Seller listing not found")
+
         # Get seller profile from users collection (where profile data is stored)
         seller_id = listing.get("sellerId")
         seller = None

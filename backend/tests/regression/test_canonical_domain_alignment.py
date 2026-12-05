@@ -42,7 +42,9 @@ def test_city_seo_service_site_url_is_apex():
 def test_organization_json_ld_uses_apex():
     org = SEOService.generate_organization_json_ld()
     assert org["url"] == APEX
-    assert org["logo"] == f"{APEX}/logo.png"
+    # No logo asset exists under frontend/public; the property must stay absent
+    # until a valid official asset is supplied.
+    assert "logo" not in org
 
 
 def test_internal_links_use_apex():

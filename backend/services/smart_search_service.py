@@ -114,7 +114,11 @@ class SmartSearchService:
         self._cache_loading = True
         try:
             # Get distinct product names
-            self._product_names_cache = await self.db.products.distinct("name")
+            # Public product names only (central publication policy).
+            from services.publication_eligibility import public_product_query
+            self._product_names_cache = await self.db.products.distinct(
+                "name", await public_product_query(self.db, {})
+            )
             
             # Get distinct category names
             self._category_names_cache = await self.db.categories.distinct("name")

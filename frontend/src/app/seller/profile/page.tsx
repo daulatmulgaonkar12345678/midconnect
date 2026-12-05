@@ -233,7 +233,7 @@ export default function SellerProfilePage() {
       <footer className="bg-white border-t mt-12">
         <div className="max-w-4xl mx-auto px-4 py-6 text-center">
           <p className="text-gray-600">India's trusted B2B marketplace</p>
-          <p className="text-gray-500 text-sm mt-1">Connecting verified buyers and sellers across industries.</p>
+          <p className="text-gray-500 text-sm mt-1">Connecting buyers and sellers across industries.</p>
         </div>
       </footer>
     </div>

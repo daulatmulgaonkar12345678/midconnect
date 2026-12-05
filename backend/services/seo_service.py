@@ -37,9 +37,9 @@ INTENT_WORDS = {
     "cheap": "Cheap",
 }
 INTENT_CTAS = {
-    "price": "Compare prices from verified sellers.",
-    "buy": "Buy directly from verified manufacturers.",
-    "suppliers": "Connect with top verified suppliers.",
+    "price": "Compare prices from sellers.",
+    "buy": "Buy directly from manufacturers.",
+    "suppliers": "Connect with suppliers.",
     "wholesale": "Get wholesale rates on bulk orders.",
     "cheap": "Find the most affordable options.",
 }
@@ -220,9 +220,9 @@ class SEOService:
 
     # Rotating factual CTAs used to top descriptions up to the length band.
     DESC_CTAS = [
-        "Compare verified sellers on UdyogConnect.",
-        "Request quotes from verified sellers on UdyogConnect.",
-        "Get bulk pricing from verified sellers on UdyogConnect.",
+        "Compare sellers on UdyogConnect.",
+        "Request quotes from sellers on UdyogConnect.",
+        "Get bulk pricing from sellers on UdyogConnect.",
         "Shortlist suppliers and request quotes on UdyogConnect.",
     ]
 
@@ -410,6 +410,12 @@ class SEOService:
         # Try: {Intent} {Product} Prices in India ({year}) | UdyogConnect — keeps intent+year even without price
         intent_year = f"{intent_pick} {clean_name} Prices in India ({year}) | {cls.SITE_NAME}"
         if len(intent_year) <= 65:
+            # Short names fall under the validator's 50-char floor: add the
+            # product's own descriptor (still capped at 65).
+            if len(intent_year) < 50:
+                descriptive = f"{intent_pick} {clean_name} Prices & Suppliers in India ({year}) | {cls.SITE_NAME}"
+                if 50 <= len(descriptive) <= 65:
+                    return descriptive
             return intent_year
 
         # Try: {Intent} {Product} in India ({year}) | UdyogConnect — shorter form that still carries intent+year
@@ -421,7 +427,7 @@ class SEOService:
         if category_keyword:
             cat_title = f"Buy {clean_name} Online | {category_keyword} Suppliers India | {cls.SITE_NAME}"
         else:
-            cat_title = f"Buy {clean_name} Online | Verified Suppliers India | {cls.SITE_NAME}"
+            cat_title = f"Buy {clean_name} Online | Suppliers in India | {cls.SITE_NAME}"
         if len(cat_title) <= 65:
             return cat_title
         
@@ -436,6 +442,12 @@ class SEOService:
         # Minimal
         minimal = f"{clean_name} Suppliers India | {cls.SITE_NAME}"
         if len(minimal) <= 65:
+            # Meet the validator's 50-char floor for short names by adding the
+            # descriptor (never exceeds 65, so the cap still holds).
+            if len(minimal) < 50:
+                extended = f"{clean_name} Suppliers & Manufacturers India | {cls.SITE_NAME}"
+                if 50 <= len(extended) <= 65:
+                    return extended
             return minimal
         
         max_len = 65 - len(f" Suppliers India | {cls.SITE_NAME}") - 3
@@ -475,7 +487,7 @@ class SEOService:
 
         facts = []
         if seller_count and seller_count > 0:
-            facts.append(f"{seller_count} verified seller{"s" if seller_count != 1 else ""}")
+            facts.append(f"{seller_count} seller{"s" if seller_count != 1 else ""}")
         if min_price and min_price > 0 and max_price and max_price > min_price:
             facts.append(f"₹{cls._format_price(min_price)}–₹{cls._format_price(max_price)}")
         elif min_price and min_price > 0:
@@ -539,13 +551,13 @@ class SEOService:
                 )
             elif seller_count > 0:
                 desc = (
-                    f"{intent_prefix}. {seller_count}+ verified sellers. "
+                    f"{intent_prefix}. {seller_count}+ sellers. "
                     f"{intent_cta} Get quotes on UdyogConnect."
                 )
             else:
                 desc = f"{intent_prefix}. {intent_cta} Request quotes on UdyogConnect today."
         else:
-            cta = "Compare verified manufacturers, dealers & distributors on UdyogConnect."
+            cta = "Compare manufacturers, dealers & distributors on UdyogConnect."
             close = "Get best deals today."
 
             if min_price:
@@ -557,7 +569,7 @@ class SEOService:
             elif seller_count > 1:
                 desc = (
                     f"{clean_name} suppliers in {region}. "
-                    f"{seller_count}+ verified sellers with transparent pricing. "
+                    f"{seller_count}+ sellers with transparent pricing. "
                     f"{cta}"
                 )
             else:
@@ -571,12 +583,12 @@ class SEOService:
             if min_price:
                 desc = (
                     f"{clean_name} suppliers in {region}. From ₹{cls._format_price(min_price)}. "
-                    f"Compare verified sellers on UdyogConnect."
+                    f"Compare sellers on UdyogConnect."
                 )
             else:
                 desc = (
                     f"{clean_name} suppliers in {region}. "
-                    f"Compare verified sellers on UdyogConnect."
+                    f"Compare sellers on UdyogConnect."
                 )
         if len(desc) > 160:
             desc = desc[:157].rstrip() + "..."
@@ -630,10 +642,10 @@ class SEOService:
         sections = []
         
         # ===== H1 =====
-        sections.append(f"# {clean_name} Suppliers in India — Verified Manufacturers & Dealers ({year})")
+        sections.append(f"# {clean_name} Suppliers in India — Manufacturers & Dealers ({year})")
         
         # ===== Introduction — human-style opener with real use-case prose =====
-        seller_text = f"{seller_count}+ verified" if seller_count > 1 else "verified"
+        seller_text = f"{seller_count}+" if seller_count > 1 else "several"
         use_case_prose = cls.INDUSTRY_USE_CASES_PROSE.get(category_key, cls.INDUSTRY_USE_CASES_PROSE["default"])
         price_mention = f" Prices start from ₹{cls._format_price(min_price)}." if min_price else ""
         # City availability signal — boosts "{product} in {city}" queries
@@ -655,7 +667,7 @@ class SEOService:
 
         intro = f"""{opener_line} {cls.SITE_NAME} connects you with {seller_text} suppliers, manufacturers, and dealers of {clean_name} across {city_names} and other major industrial hubs.{price_mention}
 
-{clean_name} is typically used for {use_case_prose}. Procurement teams choose {cls.SITE_NAME} to compare multiple verified sellers in one place, lock in bulk pricing, and shortlist local suppliers for faster delivery and on-site support."""
+{clean_name} is typically used for {use_case_prose}. Procurement teams choose {cls.SITE_NAME} to compare multiple sellers in one place, lock in bulk pricing, and shortlist local suppliers for faster delivery and on-site support."""
         sections.append(intro.strip())
 
         # ===== Template-variant highlight block (MARKET / BUYER / LOCAL / TECH) =====
@@ -673,7 +685,7 @@ Current market price for {clean_name} starts from {price_display}. Prices vary b
 
 ### Supplier Availability
 
-{seller_phrase} verified suppliers are currently active on {cls.SITE_NAME}, each with its own MOQ, delivery timeline, and payment terms. Multi-quote comparison is the fastest way to benchmark prices in real time.
+{seller_phrase} suppliers are currently active on {cls.SITE_NAME}, each with its own MOQ, delivery timeline, and payment terms. Multi-quote comparison is the fastest way to benchmark prices in real time.
 
 ### Demand Across Industrial Hubs
 
@@ -705,7 +717,7 @@ Common supply zones include MIDC estates, GIDC estates, SIDCO areas, and neighbo
 
 ### Nearby City Coverage
 
-Sellers also serve nearby regions for quick dispatch — state capital buyers often get same-day delivery, while surrounding districts receive {clean_name} within 1-2 business days from {cls.SITE_NAME} verified suppliers."""
+Sellers also serve nearby regions for quick dispatch — state capital buyers often get same-day delivery, while surrounding districts receive {clean_name} within 1-2 business days from {cls.SITE_NAME} suppliers."""
         else:  # TECH / EDUCATION
             variant_block = f"""## {clean_name} Specifications & Real-World Usage
 
@@ -732,7 +744,7 @@ Industrial {clean_name} is available in several variants to meet diverse require
 
 {type_variants}
 
-Each variant serves specific industrial needs. Contact our verified suppliers to find the right type of {clean_name} for your application."""
+Each variant serves specific industrial needs. Contact our suppliers to find the right type of {clean_name} for your application."""
             sections.append(types_section.strip())
         
         # ===== H2: Specifications =====
@@ -756,7 +768,7 @@ Specifications vary by manufacturer and model. Contact sellers directly to discu
         # ===== H2: Market Insights (NEW — real data injection) =====
         insights_parts = []
         if seller_count > 0:
-            insights_parts.append(f"Currently, {seller_count} verified sellers offer {clean_name} on {cls.SITE_NAME}")
+            insights_parts.append(f"Currently, {seller_count} sellers offer {clean_name} on {cls.SITE_NAME}")
         if min_price and max_price and min_price != max_price:
             insights_parts.append(f"Market price ranges from ₹{cls._format_price(min_price)} to ₹{cls._format_price(max_price)} depending on specifications, brand, and order quantity")
         elif min_price:
@@ -787,7 +799,7 @@ These figures are updated as new suppliers join and pricing changes. Check the p
 
 {app_bullets}
 
-Each of these end-uses carries different spec requirements (grade, tolerance, certification), MOQ expectations, and delivery urgency — which is why comparing multiple verified suppliers on {cls.SITE_NAME} helps you match the right seller to the exact application, not just the headline price."""
+Each of these end-uses carries different spec requirements (grade, tolerance, certification), MOQ expectations, and delivery urgency — which is why comparing multiple suppliers on {cls.SITE_NAME} helps you match the right seller to the exact application, not just the headline price."""
         sections.append(app_section.strip())
 
         # ===== H2: Who Should Buy This =====
@@ -799,7 +811,7 @@ Each of these end-uses carries different spec requirements (grade, tolerance, ce
 
 {buyer_bullets}
 
-Whether you order a single piece for a repair or a full truckload for a site, our verified sellers handle both — with transparent MOQ, unit pricing, and GST-compliant invoicing on every transaction."""
+Whether you order a single piece for a repair or a full truckload for a site, our sellers handle both — with transparent MOQ, unit pricing, and GST-compliant invoicing on every transaction."""
         sections.append(who_section.strip())
         
         # ===== H2: Buying Guide =====
@@ -808,7 +820,7 @@ Whether you order a single piece for a repair or a full truckload for a site, ou
 Follow these steps to source {clean_name} efficiently through {cls.SITE_NAME}:
 
 1. **Define Requirements**: Specify exact specifications, quantity, and delivery timeline
-2. **Compare Suppliers**: Browse multiple verified sellers and compare prices, MOQ, and lead times
+2. **Compare Suppliers**: Browse multiple sellers and compare prices, MOQ, and lead times
 3. **Request Quotations**: Send RFQ to shortlisted suppliers for competitive quotes
 4. **Verify Quality**: Check seller ratings, certifications, and sample availability
 5. **Negotiate & Order**: Negotiate pricing for bulk orders and confirm delivery terms
@@ -839,7 +851,7 @@ Buying directly from manufacturers on {cls.SITE_NAME} can save 10-30% compared t
             )
             detail_blocks.append(
                 f"### {clean_name} Suppliers in {city}\n\n"
-                f"Looking for {clean_name} suppliers in {city}? Connect with verified "
+                f"Looking for {clean_name} suppliers in {city}? Connect with "
                 f"local manufacturers, dealers, and distributors{price_note}. Local "
                 f"suppliers in {city} offer faster delivery, easier returns, and on-site "
                 f"support for your industrial procurement. [View all {clean_name} "
@@ -873,14 +885,14 @@ Our network spans all major industrial hubs, ensuring quick delivery and local s
 
 {cls.SITE_NAME} is India's trusted B2B marketplace for industrial products. When sourcing {clean_name} through our platform, you benefit from:
 
-1. **Verified Suppliers**: All sellers undergo strict verification including GST and business registration checks
+1. **Listed Suppliers**: Sellers list their own business details, and GST information is shown where the seller has provided it
 2. **Price Transparency**: Compare quotes from multiple suppliers instantly with no hidden charges
 3. **Direct Communication**: Connect directly with manufacturers and distributors — no brokers involved
 4. **Pan-India Network**: Access suppliers across all major industrial cities with nationwide delivery
-5. **Quality Assurance**: Trusted brands, certified products, and seller ratings for informed decisions
+5. **Quality Assurance**: Brand, grade and certification details shown per listing, plus seller ratings for informed decisions
 6. **Bulk Pricing**: Special rates for industrial quantities and long-term procurement contracts
 
-Start sourcing {clean_name} today and get competitive quotes from verified suppliers across India."""
+Start sourcing {clean_name} today and get competitive quotes from suppliers across India."""
         sections.append(why_section.strip())
         
         # ===== H2: FAQ Section (min 3 questions) =====
@@ -931,21 +943,21 @@ Start sourcing {clean_name} today and get competitive quotes from verified suppl
             if min_price else "Pricing varies by specification, quantity, and supplier."
         )
         seller_line = (
-            f"{seller_count}+ verified sellers" if seller_count > 1
-            else ("one verified seller" if seller_count == 1 else "multiple verified sellers")
+            f"{seller_count}+ sellers" if seller_count > 1
+            else ("one seller" if seller_count == 1 else "multiple sellers")
         )
 
         # ===== H1 — template-aware =====
         if city and intent:
             intent_verb = INTENT_WORDS.get((intent or "").lower(), "Top")
-            h1 = f"# {intent_verb} {clean_name} in {region} ({year}) — Verified Suppliers & Best Prices"
+            h1 = f"# {intent_verb} {clean_name} in {region} ({year}) — Suppliers & Best Prices"
         elif city:
             h1 = f"# {clean_name} Suppliers in {region} ({year}) — Prices, Sellers & Delivery"
         elif intent:
             intent_verb = INTENT_WORDS.get((intent or "").lower(), "Top")
-            h1 = f"# {intent_verb} {clean_name} in India ({year}) — Verified Manufacturers & Dealers"
+            h1 = f"# {intent_verb} {clean_name} in India ({year}) — Manufacturers & Dealers"
         else:
-            h1 = f"# {clean_name} Suppliers in India — Verified Manufacturers & Dealers ({year})"
+            h1 = f"# {clean_name} Suppliers in India — Manufacturers & Dealers ({year})"
 
         # ===== Template-specific opening section (200-300 words, UNIQUE per combo) =====
         if template_type == "MARKET":
@@ -957,7 +969,7 @@ If you are a procurement manager comparing rates, our live listings let you benc
 
 Seasonal demand, raw-material index fluctuations, and forex exposure (for imported variants) affect {clean_name} pricing month-to-month. Tracking price movement on {cls.SITE_NAME} helps you time large orders optimally."""
         elif template_type == "BUYER":
-            intent_context = INTENT_CTAS.get((intent or "").lower(), "Compare quotes from verified sellers.")
+            intent_context = INTENT_CTAS.get((intent or "").lower(), "Compare quotes from sellers.")
             opener = f"""## How to Choose the Right {clean_name} in {region}
 
 Buying {clean_name} in {region} is a multi-step decision: matching specifications, validating supplier credentials, and negotiating delivery terms. This guide helps you move from a shortlist to a confirmed order efficiently.
@@ -966,7 +978,7 @@ Buying {clean_name} in {region} is a multi-step decision: matching specification
 
 **Step 2 — Compare {seller_line}.** Request quotes from 3-5 {region}-based sellers. Look at unit price, MOQ, GST-inclusive final cost, and payment terms — not just headline rates.
 
-**Step 3 — Validate quality.** Ask for mill-test certificates, sample delivery, or a factory visit for large orders. Verified sellers on {cls.SITE_NAME} display GST, business registration, and badge status upfront.
+**Step 3 — Validate quality.** Ask for mill-test certificates, sample delivery, or a factory visit for large orders. Sellers on {cls.SITE_NAME} show their GST details and badge status where they have provided them.
 
 **Step 4 — Lock delivery SLA.** {region} has excellent logistics to most of India; same-day delivery is common within city. {intent_context}"""
         elif template_type == "LOCAL":
@@ -1015,9 +1027,9 @@ Buying {clean_name} in {region} is a multi-step decision: matching specification
 To lock the best rate, send parallel RFQs to {seller_line} on {cls.SITE_NAME} and compare bottom-line (GST-inclusive) pricing rather than headline rates.""",
                 "buy": f"""## How to Buy {clean_name} in {region} — Step-by-Step
 
-Ready to place an order? Here is the exact buying workflow verified buyers follow on {cls.SITE_NAME}:
+Ready to place an order? Here is the exact buying workflow buyers follow on {cls.SITE_NAME}:
 
-1. **Shortlist sellers.** Filter by {region}-based suppliers with verified badge and positive response rate.
+1. **Shortlist sellers.** Filter by {region}-based suppliers with a badge and positive response rate.
 2. **Send a clear RFQ.** Specify grade, quantity, delivery address, target timeline, and payment preference. Clarity here cuts quote cycles by 50%.
 3. **Compare 3-5 quotes.** Evaluate unit price, MOQ, GST-inclusive total, freight terms (ex-works vs. delivered), and lead time.
 4. **Request a sample or test certificate.** For first-time suppliers, a sample batch or mill-test report protects against quality risk.
@@ -1035,7 +1047,7 @@ Ready to place an order? Here is the exact buying workflow verified buyers follo
 
 **Tier 3 — Stockists and traders.** Fastest delivery from existing inventory. Higher per-unit cost. Best for urgent, low-volume needs or trial orders.
 
-All verified {clean_name} suppliers in {region} on {cls.SITE_NAME} display their business type, GST credentials, response time, and historical ratings — helping you pick the right supplier type for each specific purchase.""",
+All {clean_name} suppliers in {region} on {cls.SITE_NAME} display their business type, GST credentials, response time, and historical ratings — helping you pick the right supplier type for each specific purchase.""",
                 "wholesale": f"""## Wholesale {clean_name} Sourcing in {region}
 
 Wholesale {clean_name} procurement in {region} is about unit-economics, predictability, and supplier redundancy. Bulk buyers (typically 500+ units/month) unlock pricing 10-25% below spot rates.
@@ -1045,7 +1057,7 @@ Wholesale {clean_name} procurement in {region} is about unit-economics, predicta
 - **Request price-lock clauses** against raw-material volatility (common in metals, polymers)
 - **Standardize SKUs** across sellers to simplify QC and reduce price dispersion
 - **Qualify 2-3 approved suppliers** to maintain negotiating leverage and supply continuity
-- **Align payment cycles** — 30-45 day credit terms are standard for verified buyers
+- **Align payment cycles** — 30-45 day credit terms are standard for buyers
 
 {price_line} {seller_line.capitalize()} in {region} on {cls.SITE_NAME} quote wholesale rates on request — submit a single RFQ and receive side-by-side proposals within 24-48 hours.""",
                 "cheap": f"""## Finding Affordable {clean_name} in {region}
@@ -1101,11 +1113,11 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
             ),
             (
                 f"Which is the best {clean_name} for industrial use?",
-                f"The best {clean_name} depends on your specific application, required specifications, and budget. {cls.SITE_NAME} lists {seller_text} verified suppliers offering various brands and grades. Compare seller ratings and product specifications to make an informed choice."
+                f"The best {clean_name} depends on your specific application, required specifications, and budget. {cls.SITE_NAME} lists {seller_text} suppliers offering various brands and grades. Compare seller ratings and product specifications to make an informed choice."
             ),
             (
                 f"How do I get a quote for {clean_name}?",
-                f"Visit the {clean_name} product page on {cls.SITE_NAME}, select a supplier, and click 'Request Quote'. Specify your requirements including quantity, delivery location, and timeline. You will receive competitive quotes directly from verified sellers."
+                f"Visit the {clean_name} product page on {cls.SITE_NAME}, select a supplier, and click 'Request Quote'. Specify your requirements including quantity, delivery location, and timeline. You will receive quotes directly from sellers."
             ),
         ]
         
@@ -1251,6 +1263,54 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
     
     # ==================== ENHANCED JSON-LD ====================
     
+    # Schema.org availability values. A listing is only reported as in stock
+    # when it is an active listing with a known, positive stock count. Zero
+    # stock is OutOfStock. Anything unknown is reported as no availability.
+    _AVAILABILITY_IN_STOCK = "https://schema.org/InStock"
+    _AVAILABILITY_OUT_OF_STOCK = "https://schema.org/OutOfStock"
+
+    @classmethod
+    def listing_availability(cls, seller: Dict[str, Any]) -> Optional[str]:
+        """Schema.org availability for one seller listing, or None when unknown.
+
+        Rules (from the SellerListing model: status is the source of truth,
+        is_active mirrors status == "active", stock is an int >= 0):
+        - status must be "active"; any other status (inactive, draft, paused,
+          archived) or a missing status is not offered, so None.
+        - stock must be an int. stock > 0 -> InStock; stock == 0 -> OutOfStock.
+        - stock missing or not an int -> None (unknown, never InStock).
+        """
+        if seller.get("status") != "active":
+            return None
+        stock = seller.get("stock")
+        if isinstance(stock, bool) or not isinstance(stock, int):
+            return None
+        if stock > 0:
+            return cls._AVAILABILITY_IN_STOCK
+        return cls._AVAILABILITY_OUT_OF_STOCK
+
+    @classmethod
+    def _seller_org(cls, seller: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Schema.org seller for one listing, or None when no valid business
+        name is stored. Never substitutes a placeholder or a brand name."""
+        name = seller.get("companyName")
+        if isinstance(name, str) and name.strip():
+            return {"@type": "Organization", "name": name.strip()}
+        return None
+
+    @classmethod
+    def _listing_price(cls, seller: Dict[str, Any]) -> Optional[float]:
+        """Lowest positive price for one listing, or None when there is none."""
+        candidates: List[float] = []
+        for tier in seller.get("pricingTiers") or []:
+            price = tier.get("pricePerUnit") or tier.get("price")
+            if isinstance(price, (int, float)) and price > 0:
+                candidates.append(float(price))
+        lowest = seller.get("lowestPrice")
+        if isinstance(lowest, (int, float)) and lowest > 0:
+            candidates.append(float(lowest))
+        return min(candidates) if candidates else None
+
     @classmethod
     def generate_json_ld(
         cls,
@@ -1258,15 +1318,31 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         sellers: List[Dict[str, Any]],
         category_name: str = None,
         seller_count: int = None,
+        description: str = None,
     ) -> Dict[str, Any]:
         """
-        Generate enhanced JSON-LD structured data for Google rich snippets.
-        
-        Uses Product schema with:
-        - Proper brand
-        - AggregateOffer for multiple sellers
-        - offerCount
-        - priceCurrency: INR
+        Generate Product JSON-LD that matches the visible product information.
+
+        ``description`` is the description the page itself shows (the same value
+        as seoDescription). When given it is used verbatim so the structured data
+        cannot disagree with the rendered metadata; when omitted the legacy
+        selection (stored-or-generated) applies.
+
+        Offers:
+        - One eligible listing with a numeric price -> Offer.
+        - Several eligible listings with numeric prices -> AggregateOffer with
+          lowPrice, highPrice and offerCount = number of priced offers.
+        - No numeric price -> Offer with no price (a quote is requested), and
+          no numeric PriceSpecification. "Request Quote" is never a price.
+        - priceCurrency is set only when the listing currency is known.
+          Listings with no currency are not given a currency; INR is not
+          assumed.
+        - availability per offer comes from listing_availability(). It is
+          omitted when the listing status or stock is unknown.
+
+        Brand and manufacturer come only from product["manufacturer"] (a
+        manufacturer name the admin set). Seller company names are never used
+        as brand or manufacturer, and no verification claim is made.
 
         F1: `seller_count` lets the caller pass the authoritative distinct
         eligible-seller count so the generated description never bakes in a
@@ -1274,29 +1350,17 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         """
         product_name = product.get("name", "Industrial Product")
         product_slug = product.get("slug", "")
-        description = (
-            cls.usable_stored_description(product, product_name)
-            or cls.generate_product_description(
-                product_name, product_slug,
-                seller_count if seller_count is not None else len(sellers),
-                category_name=category_name
+        if not description:
+            description = (
+                cls.usable_stored_description(product, product_name)
+                or cls.generate_product_description(
+                    product_name, product_slug,
+                    seller_count if seller_count is not None else len(sellers),
+                    category_name=category_name
+                )
             )
-        )
-        
-        # Get price range from sellers
-        prices = []
-        for seller in sellers:
-            pricing_tiers = seller.get("pricingTiers", [])
-            if pricing_tiers:
-                for tier in pricing_tiers:
-                    price = tier.get("pricePerUnit") or tier.get("price")
-                    if price and price > 0:
-                        prices.append(float(price))
-            lowest = seller.get("lowestPrice")
-            if lowest and lowest > 0:
-                prices.append(float(lowest))
-        
-        # Get images
+
+        # Images: the product's own images first, then the first seller's.
         images = product.get("images", [])
         if not images and sellers:
             for seller in sellers:
@@ -1304,79 +1368,136 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
                 if seller_images:
                     images = seller_images[:3]
                     break
-        
-        # Get brand from first seller or default
-        brand_name = "Various Manufacturers"
-        if sellers and len(sellers) == 1:
-            brand_name = sellers[0].get("companyName", "Verified Supplier")
-        
-        # Build Product schema
-        json_ld = {
+
+        json_ld: Dict[str, Any] = {
             "@context": "https://schema.org",
             "@type": "Product",
             "name": product_name,
             "description": description[:500],
             "url": f"{cls.SITE_URL}/products/{product_slug}",
-            "brand": {
-                "@type": "Brand",
-                "name": brand_name
-            },
             "category": category_name or "Industrial Products",
-            "manufacturer": {
-                "@type": "Organization",
-                "name": brand_name
-            }
         }
-        
-        # Add images
+
+        # Brand / manufacturer: only from an explicit, admin-set manufacturer.
+        manufacturer = product.get("manufacturer")
+        if isinstance(manufacturer, str) and manufacturer.strip():
+            name = manufacturer.strip()
+            json_ld["brand"] = {"@type": "Brand", "name": name}
+            json_ld["manufacturer"] = {"@type": "Organization", "name": name}
+
         if images:
             json_ld["image"] = images[:5]
-        
-        # Add offers (AggregateOffer for marketplace)
-        if prices:
-            low_price = min(prices)
-            high_price = max(prices)
-            offer_count = len(sellers)
-            
-            if offer_count > 1:
-                json_ld["offers"] = {
-                    "@type": "AggregateOffer",
-                    "priceCurrency": "INR",
-                    "lowPrice": round(low_price, 2),
-                    "highPrice": round(high_price, 2),
-                    "offerCount": offer_count,
-                    "availability": "https://schema.org/InStock",
-                    "seller": {
-                        "@type": "Organization",
-                        "name": f"Verified Suppliers on {cls.SITE_NAME}"
-                    }
-                }
-            else:
-                json_ld["offers"] = {
-                    "@type": "Offer",
-                    "priceCurrency": "INR",
-                    "price": round(low_price, 2),
-                    "availability": "https://schema.org/InStock",
-                    "seller": {
-                        "@type": "Organization",
-                        "name": sellers[0].get("companyName", "Verified Supplier") if sellers else "Verified Supplier"
-                    }
-                }
-        else:
-            # No price available - Request for Quote
-            json_ld["offers"] = {
-                "@type": "Offer",
-                "priceCurrency": "INR",
-                "availability": "https://schema.org/InStock",
-                "priceSpecification": {
-                    "@type": "PriceSpecification",
-                    "price": "Request Quote",
-                    "priceCurrency": "INR"
-                }
-            }
-        
+
+        # Only listings that are offered (status == "active") feed the offers.
+        # Inactive, draft, paused, archived or deleted listings are excluded.
+        offerable = [s for s in sellers if s.get("status") == "active"]
+        offers = cls._build_offers(offerable)
+        if offers is not None:
+            json_ld["offers"] = offers
+
         return json_ld
-    
+
+    @classmethod
+    def _build_offers(cls, sellers: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Offer / AggregateOffer for the eligible listings, or None if none."""
+        if not sellers:
+            return None
+
+        priced = []
+        for seller in sellers:
+            price = cls._listing_price(seller)
+            if price is not None:
+                priced.append((seller, price))
+
+        # Currency is reported only when every priced listing states the same
+        # currency. Otherwise it is omitted rather than assumed.
+        currencies = {
+            str(s.get("currency")).strip().upper()
+            for s, _ in priced
+            if s.get("currency")
+        }
+        all_stated = all(s.get("currency") for s, _ in priced)
+        currency = currencies.pop() if (len(currencies) == 1 and all_stated) else None
+
+        def _with_currency(offer: Dict[str, Any]) -> Dict[str, Any]:
+            if currency:
+                offer["priceCurrency"] = currency
+            return offer
+
+        if not priced:
+            # No numeric price: a quote is requested. No price and no
+            # PriceSpecification with a non-numeric value.
+            offer: Dict[str, Any] = {"@type": "Offer"}
+            if len(sellers) == 1:
+                org = cls._seller_org(sellers[0])
+                if org:
+                    offer["seller"] = org
+            availability = cls._aggregate_availability(sellers)
+            if availability:
+                offer["availability"] = availability
+            return offer
+
+        availability = cls._aggregate_availability([s for s, _ in priced])
+
+        if len(priced) == 1:
+            seller, price = priced[0]
+            offer = {"@type": "Offer", "price": round(price, 2)}
+            org = cls._seller_org(seller)
+            if org:
+                offer["seller"] = org
+            if availability:
+                offer["availability"] = availability
+            return _with_currency(offer)
+
+        # Several priced offers. A low/high range is only meaningful when all
+        # offers share one currency. Across currencies (or when any priced
+        # listing has no stated currency) no range is computed: each offer is
+        # kept separately with its own currency, and nothing is converted.
+        if currency:
+            prices = [p for _, p in priced]
+            offer = {
+                "@type": "AggregateOffer",
+                "lowPrice": round(min(prices), 2),
+                "highPrice": round(max(prices), 2),
+                "offerCount": len(priced),
+                "priceCurrency": currency,
+            }
+            if availability:
+                offer["availability"] = availability
+            return offer
+
+        individual = []
+        for seller, price in priced:
+            item: Dict[str, Any] = {"@type": "Offer", "price": round(price, 2)}
+            org = cls._seller_org(seller)
+            if org:
+                item["seller"] = org
+            item_currency = str(seller.get("currency") or "").strip().upper()
+            if item_currency:
+                item["priceCurrency"] = item_currency
+            item_availability = cls.listing_availability(seller)
+            if item_availability:
+                item["availability"] = item_availability
+            individual.append(item)
+
+        return {
+            "@type": "AggregateOffer",
+            "offerCount": len(priced),
+            "offers": individual,
+        }
+
+    @classmethod
+    def _aggregate_availability(cls, sellers: List[Dict[str, Any]]) -> Optional[str]:
+        """InStock if any offer is in stock, OutOfStock if all known offers are
+        out of stock, None when no offer's availability is known."""
+        known = [cls.listing_availability(s) for s in sellers]
+        known = [a for a in known if a]
+        if not known:
+            return None
+        if cls._AVAILABILITY_IN_STOCK in known:
+            return cls._AVAILABILITY_IN_STOCK
+        return cls._AVAILABILITY_OUT_OF_STOCK
+
     @classmethod
     def generate_breadcrumb_json_ld(
         cls,
@@ -1436,8 +1557,7 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
             "@type": "Organization",
             "name": cls.SITE_NAME,
             "url": cls.SITE_URL,
-            "logo": f"{cls.SITE_URL}/logo.png",
-            "description": "India's trusted B2B marketplace for industrial products. Connect with verified manufacturers, dealers, and distributors.",
+            "description": "India's trusted B2B marketplace for industrial products. Connect with manufacturers, dealers, and distributors.",
             "address": {
                 "@type": "PostalAddress",
                 "streetAddress": "D2, Kedareshwar Park, Gujarwadi, Katraj",
@@ -1472,7 +1592,7 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         faqs = [
             {
                 "question": f"Where can I buy {clean_name} in India?",
-                "answer": f"You can buy {clean_name} from {seller_count if seller_count > 0 else 'multiple'} verified suppliers on {cls.SITE_NAME}. Our platform connects you directly with manufacturers, dealers, and distributors across India."
+                "answer": f"You can buy {clean_name} from {seller_count if seller_count > 0 else 'multiple'} suppliers on {cls.SITE_NAME}. Our platform connects you directly with manufacturers, dealers, and distributors across India."
             },
             {
                 "question": f"What is the price of {clean_name}?",
@@ -1480,11 +1600,11 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
             },
             {
                 "question": f"How do I get a quote for {clean_name}?",
-                "answer": f"Getting a quote is simple: 1) Browse {clean_name} listings on {cls.SITE_NAME}, 2) Select your preferred supplier, 3) Click 'Request Quote' and specify your requirements, 4) Receive quotes directly from verified sellers."
+                "answer": f"Getting a quote is simple: 1) Browse {clean_name} listings on {cls.SITE_NAME}, 2) Select your preferred supplier, 3) Click 'Request Quote' and specify your requirements, 4) Receive quotes directly from sellers."
             },
             {
-                "question": f"Are the {clean_name} suppliers on {cls.SITE_NAME} verified?",
-                "answer": f"Yes, all suppliers on {cls.SITE_NAME} undergo verification before listing. We verify business registration, GST details, and business history to ensure you're dealing with legitimate suppliers."
+                "question": f"How do I check a {clean_name} supplier on {cls.SITE_NAME}?",
+                "answer": f"Sellers on {cls.SITE_NAME} provide their own business details. Review the GST details and badge shown on each listing before you order."
             }
         ]
         

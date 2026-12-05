@@ -4,6 +4,13 @@ import { getPublicCategories, getProducts } from '@/lib/api';
 import Link from 'next/link';
 import { Package, Users, ArrowRight, ArrowLeft, Shield, Star } from 'lucide-react';
 import { SITE_URL } from '@/lib/siteUrl';
+import {
+  categoryBreadcrumbJsonLd,
+  categoryCollectionPageJsonLd,
+  categoryCountLine,
+  categoryMetaDescription,
+  isCanonicalCategorySlug,
+} from '@/lib/categorySeo';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || '';
 
@@ -69,12 +76,12 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     );
     
     if (category) {
-      const title = `Buy ${category.name} Online | Verified Suppliers India | UdyogConnect`;
-      const description = `Explore ${category.productCount}+ ${category.name} products from verified suppliers in India. Compare prices, specifications & MOQ. Get best deals on UdyogConnect.`;
+      const title = `Buy ${category.name} Online | Suppliers India | UdyogConnect`;
+      const description = categoryMetaDescription(category.name, category);
       
       return {
         title: title.length > 65 ? `${category.name} Suppliers India | UdyogConnect` : title,
-        description: description.slice(0, 160),
+        description,
         keywords: `${category.name}, buy ${category.name}, ${category.name} suppliers, ${category.name} manufacturers, India, B2B marketplace`,
         openGraph: {
           title,
@@ -97,7 +104,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   
   return { 
     title: 'Category - UdyogConnect',
-    description: 'Browse industrial products from verified suppliers on UdyogConnect.'
+    description: 'Browse industrial products from sellers on UdyogConnect.'
   };
 }
 
@@ -211,6 +218,33 @@ export default async function CategoryPage({ params }: Props) {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+      {/* Structured data: emitted once, only for a resolved category with a valid persisted slug. */}
+      {category && isCanonicalCategorySlug(category.slug) && (
+        <>
+          <script
+            type="application/ld+json"
+            data-testid="category-breadcrumb-jsonld"
+            dangerouslySetInnerHTML={{
+              __html: JSON.stringify(categoryBreadcrumbJsonLd(category.name, category.slug as string)),
+            }}
+          />
+          <script
+            type="application/ld+json"
+            data-testid="category-collection-jsonld"
+            dangerouslySetInnerHTML={{
+              __html: JSON.stringify(
+                categoryCollectionPageJsonLd({
+                  name: category.name,
+                  slug: category.slug as string,
+                  description: (category as { description?: string }).description,
+                  productCount: category.productCount,
+                  listingCount: category.listingCount,
+                }),
+              ),
+            }}
+          />
+        </>
+      )}
       {/* SEO v2.1 - Structured Breadcrumb */}
       <nav className="text-sm text-gray-500 mb-6" aria-label="Breadcrumb">
         <ol className="flex items-center" itemScope itemType="https://schema.org/BreadcrumbList">
@@ -283,9 +317,7 @@ export default async function CategoryPage({ params }: Props) {
               {category.name} Suppliers in India
             </h1>
             <p className="text-gray-500 mt-2">
-              {products.length > 0 
-                ? `${products.length} products from ${category.listingCount || products.length} verified sellers`
-                : 'No products currently available'}
+              {categoryCountLine(products.length, category)}
             </p>
           </div>
 
@@ -352,7 +384,7 @@ export default async function CategoryPage({ params }: Props) {
               </div>
               <h3 className="text-lg font-semibold text-gray-900 mb-2">Sellers Coming Soon</h3>
               <p className="text-gray-500 max-w-sm mx-auto">
-                We're connecting with verified suppliers in this category.
+                We're connecting with sellers in this category.
               </p>
             </div>
           )}
@@ -364,7 +396,7 @@ export default async function CategoryPage({ params }: Props) {
                 About {category.name}
               </h2>
               <p className="text-gray-600 mb-4">
-                UdyogConnect connects you with verified suppliers, manufacturers, and dealers 
+                UdyogConnect connects you with suppliers, manufacturers, and dealers
                 of {category.name} across India. Whether you need bulk quantities for industrial 
                 projects or are looking for competitive pricing, our platform offers direct 
                 access to trusted sellers.
@@ -376,7 +408,7 @@ export default async function CategoryPage({ params }: Props) {
               <ul className="space-y-2 text-gray-600">
                 <li className="flex items-start gap-2">
                   <Shield className="h-5 w-5 text-green-500 mt-0.5" />
-                  <span><strong>Verified Suppliers:</strong> All sellers undergo strict verification</span>
+                  <span><strong>Compare Listings:</strong> View each seller's listed prices and MOQs</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Star className="h-5 w-5 text-yellow-500 mt-0.5" />

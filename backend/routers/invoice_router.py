@@ -12,6 +12,8 @@ from bson import ObjectId
 import logging
 import urllib.parse
 
+from services.seo_refresh_queue import enqueue_for_listing
+
 from models.business_tools import InvoiceCreate, InvoiceStatusUpdate, PaymentEntryCreate, ReminderSettingsUpdate, Permission
 from services.invoice_pdf_service import generate_invoice_pdf, generate_merged_invoice_pdf
 from utils.permissions import authenticate_user, resolve_seller_id, require_user_permission
@@ -598,6 +600,7 @@ def init_invoice_router(db, verify_token_func, activity_log_service, composite_r
                                             deduct_qty = comp["quantity"] * item["quantity"]
                                             new_stock = max(0, prev_stock - deduct_qty)
                                             await db.sellerListings.update_one({"_id": comp["listingId"]}, {"$set": {"stock": new_stock, "updatedAt": now}})
+                                            await enqueue_for_listing(db, comp["listingId"], "invoice_component_stock_deducted")
                                             comp_prod = await db.products.find_one({"_id": comp_listing.get("productId")})
                                             await db.inventory_logs.insert_one({
                                                 "sellerId": ObjectId(seller_id), "listingId": comp["listingId"],
@@ -669,6 +672,7 @@ def init_invoice_router(db, verify_token_func, activity_log_service, composite_r
                                 if actual_deduct > 0:
                                     new_stock = max(0, prev_stock - actual_deduct)
                                     await db.sellerListings.update_one({"_id": ObjectId(item["productId"])}, {"$set": {"stock": new_stock, "updatedAt": now}})
+                                    await enqueue_for_listing(db, ObjectId(item["productId"]), "invoice_stock_deducted")
                                     await db.inventory_logs.insert_one({
                                         "sellerId": ObjectId(seller_id), "listingId": ObjectId(item["productId"]),
                                         "productName": item["productName"], "changeType": "sale",

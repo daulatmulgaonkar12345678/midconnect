@@ -139,7 +139,7 @@ def test_generated_description_uses_seed_and_live_facts():
     )
     base = seo_service.PRODUCT_DESCRIPTION_SEEDS[PANEL_FAN_SLUG].rstrip(".")
     assert d.startswith(base)
-    assert "4 verified sellers" in d
+    assert "4 sellers" in d
     assert "₹120" in d and "₹450" in d
     assert 40 <= len(d) <= 165
 
@@ -148,7 +148,7 @@ def test_generated_description_single_seller_wording():
     d = seo_service.generate_product_description(
         "Panel Fan", PANEL_FAN_SLUG, 1, None, None, None
     )
-    assert "1 verified seller " in d or d.endswith("1 verified seller.")
+    assert "1 seller " in d or d.endswith("1 seller.")
 
 
 def test_generated_description_never_exceeds_natural_band():
@@ -213,37 +213,37 @@ class TestCityPageSupplyGate:
     exactly the documents it inserted (tagged)."""
 
     def setup_method(self):
-        from motor.motor_asyncio import AsyncIOMotorClient
         from phase1_db_guard import validate_test_target
 
         url = os.getenv("PHASE1_TEST_MONGO_URL")
         db_name = os.getenv("PHASE1_TEST_DB_NAME")
-        validate_test_target(url, db_name)
-        self.client = AsyncIOMotorClient(url, serverSelectionTimeoutMS=5000)
-        self.db = self.client[db_name]
+        self.iso_name = db_name + "_" + uuid.uuid4().hex[:8]
+        validate_test_target(url, self.iso_name)
         self.tag = "R1-" + uuid.uuid4().hex[:8]
 
     def teardown_method(self):
-        # Fresh client: the setup client is bound to the per-test event loop
-        # that asyncio.run has already closed by teardown time.
+        # Nothing shared to clean: each test dropped its own isolated database.
+        pass
+
+    async def _run_isolated(self, scenario):
+        """Run scenario() on a Motor client created inside this loop, on the isolated DB.
+
+        Drops only this test's isolated database and closes the client, even on failure.
+        """
         from motor.motor_asyncio import AsyncIOMotorClient
 
-        url = os.getenv("PHASE1_TEST_MONGO_URL")
-        db_name = os.getenv("PHASE1_TEST_DB_NAME")
-        client = AsyncIOMotorClient(url, serverSelectionTimeoutMS=5000)
-
-        async def _clean():
-            db = client[db_name]
-            await db.users.delete_many({"tag": self.tag})
-            await db.products.delete_many({"tag": self.tag})
-            await db.sellerListings.delete_many({"tag": self.tag})
-
-        asyncio.run(_clean())
-        client.close()
+        client = None
         try:
-            self.client.close()
-        except Exception:
-            pass
+            client = AsyncIOMotorClient(os.getenv("PHASE1_TEST_MONGO_URL"), serverSelectionTimeoutMS=5000)
+            self.db = client[self.iso_name]
+            return await scenario()
+        finally:
+            try:
+                if client is not None:
+                    await client.drop_database(self.iso_name)
+            finally:
+                if client is not None:
+                    client.close()
 
     async def _seed(self):
         """Pune: 2 eligible sellers (+1 deleted ignored). Nagpur: only a
@@ -258,17 +258,32 @@ class TestCityPageSupplyGate:
                 "suspended": {"sellerStatus": "suspended"},
                 "inactive": {"isActive": False},
             }
-            for name in ["active1", "active2", "deleted", "suspended", "inactive"]:
+            # Canonical seller city is profile.city (top-level city is fallback only).
+            seller_city = {
+                "active1": "Pune", "active2": "Pune", "deleted": "Pune",
+                "suspended": "Nagpur", "inactive": "Nagpur",
+            }
+            # Surat seller: one seller with two Surat listings (counted once).
+            sellers_names = ["active1", "active2", "deleted", "suspended", "inactive", "surat"]
+            seller_city["surat"] = "Surat"
+            for name in sellers_names:
                 uid = ObjectId()
                 await self.db.users.insert_one({
                     "_id": uid, "role": "seller", "tag": self.tag,
-                    "isActive": True, "accountStatus": "active", **overrides.get(name, {}),
+                    "isActive": True, "accountStatus": "active",
+                    # Publication policy requires GST verification for public supply.
+                    "gst": {"verified": True, "status": "verified"}, "sellerStatus": "active",
+                    "profile": {"city": seller_city[name]}, **overrides.get(name, {}),
                 })
                 sellers[name] = uid
             pid = ObjectId()
+            category_id = ObjectId()
+            # Category-version gate: existing category with integer seoVersion and a matching stamp.
+            await self.db.categories.insert_one({"_id": category_id, "name": "Panel Fans", "seoVersion": 1})
             await self.db.products.insert_one({
                 "_id": pid, "tag": self.tag, "name": "Panel Fan",
-                "slug": f"{self.tag}-panel-fan", "isActive": True,
+                "slug": f"{self.tag}-panel-fan", "isActive": True, "seoValidationStatus": "APPROVED",
+                "categoryId": category_id, "seoCategoryVersion": 1,
             })
 
             def listing(seller, city, price):
@@ -284,8 +299,8 @@ class TestCityPageSupplyGate:
                 listing("deleted", "Pune", 1.0),      # must NOT count or display
                 listing("suspended", "Nagpur", 5.0),  # must NOT count
                 listing("inactive", "Nagpur", 6.0),   # must NOT count
-                listing("active1", "Surat", 90.0),
-                listing("active1", "Surat", 95.0),    # same seller again: 1 supplier
+                listing("surat", "Surat", 90.0),
+                listing("surat", "Surat", 95.0),      # same seller again: 1 supplier
             ])
             return pid
 
@@ -300,20 +315,18 @@ class TestCityPageSupplyGate:
 
     def test_counts_distinct_eligible_sellers_with_real_prices(self):
         async def scenario():
-            # Motor binds to the loop of its first operation: seed and query
-            # inside ONE asyncio.run so the client never faces a closed loop.
             await self._seed()
             return await self._page(f"{self.tag}-panel-fan", "Pune")
 
-        data = asyncio.run(scenario())
+        data = asyncio.run(self._run_isolated(scenario))
         assert data is not None
         assert data["stats"]["sellerCount"] == 2
         assert data["stats"]["minPrice"] == 120.0
         assert len(data["sellers"]) == 2, "deleted seller must not be displayed"
         desc = data["seo"]["jsonLd"]["description"]
-        assert "2 verified suppliers in Pune" in desc
+        assert "2 suppliers in Pune" in desc
         faq_answer = data["seo"]["faqJsonLd"]["mainEntity"][0]["acceptedAnswer"]["text"]
-        assert "2 verified suppliers" in faq_answer
+        assert "2 suppliers" in faq_answer
 
     def test_zero_supply_city_returns_none(self):
         async def scenario():
@@ -323,7 +336,7 @@ class TestCityPageSupplyGate:
             mumbai = await self._page(slug, "Mumbai")
             return nagpur, mumbai
 
-        nagpur, mumbai = asyncio.run(scenario())
+        nagpur, mumbai = asyncio.run(self._run_isolated(scenario))
         assert nagpur is None
         assert mumbai is None
 
@@ -332,10 +345,10 @@ class TestCityPageSupplyGate:
             await self._seed()
             return await self._page(f"{self.tag}-panel-fan", "Surat")
 
-        data = asyncio.run(scenario())
+        data = asyncio.run(self._run_isolated(scenario))
         assert data is not None
         assert data["stats"]["sellerCount"] == 1, "same seller twice counts once"
         assert data["stats"]["minPrice"] == 90.0
         desc = data["seo"]["jsonLd"]["description"]
-        assert "1 verified supplier in Surat" in desc
-        assert "1 verified suppliers" not in desc
+        assert "1 supplier in Surat" in desc
+        assert "1 suppliers" not in desc

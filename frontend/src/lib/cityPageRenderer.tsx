@@ -5,6 +5,7 @@
  *   /products/[slug]/[intent]/in/[city]/page.tsx
  */
 
+import { buildCacheTag } from './cacheTags';
 import { SITE_URL, toRelativeUrl } from './siteUrl';
 
 const API = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BACKEND_URL || '';
@@ -12,8 +13,11 @@ const API = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL
 export async function fetchCityData(slug: string, city: string, intent?: string) {
   try {
     const q = intent ? `?intent=${encodeURIComponent(intent)}` : '';
+    // Tagged so the backend's targeted revalidation (productSlug:<slug>) purges
+    // this product's city data without touching other products.
+    const tags = [buildCacheTag('productSlug', slug)].filter((t): t is string => t !== null);
     const res = await fetch(`${API}/api/products/${slug}/city/${city}${q}`, {
-      next: { revalidate: 3600 },
+      next: { revalidate: 3600, tags },
     });
     if (!res.ok) return null;
     return await res.json();
@@ -112,7 +116,6 @@ export function renderCityPage(
     '@type': 'Organization',
     name: 'UdyogConnect',
     url: SITE_URL,
-    logo: `${SITE_URL}/logo.png`,
     description: "India's trusted B2B marketplace for industrial products.",
   };
 
