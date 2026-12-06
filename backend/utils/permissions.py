@@ -5,6 +5,8 @@ Single source of truth for auth, role checks, and seller scoping.
 
 from fastapi import HTTPException
 from bson import ObjectId
+from bson.errors import InvalidId
+from pymongo.errors import PyMongoError
 import logging
 
 logger = logging.getLogger(__name__)
@@ -119,12 +121,23 @@ async def check_user_permission(db, user: dict, permission: str) -> bool:
     if not role_id:
         return False
 
+    # A malformed role ID is an ordinary denial, not a database outage.
     try:
-        role = await db.roles.find_one({"_id": ObjectId(str(role_id)), "isActive": True})
-        if role and permission in role.get("permissions", []):
-            return True
-    except Exception:
-        pass
+        role_oid = ObjectId(str(role_id))
+    except (InvalidId, TypeError):
+        return False
+
+    try:
+        role = await db.roles.find_one({"_id": role_oid, "isActive": True})
+    except PyMongoError as e:
+        logger.error("[PERMISSION] role lookup unavailable: %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail="DATABASE_UNAVAILABLE")
+    except Exception as e:
+        logger.error("[PERMISSION] role lookup failed unexpectedly: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Permission check failed")
+
+    if role and permission in role.get("permissions", []):
+        return True
 
     return False
 
@@ -141,14 +154,26 @@ async def authenticate_user(db, verify_token_func, authorization: str) -> dict:
     token = authorization.replace("Bearer ", "")
     try:
         decoded_token = await verify_token_func(token)
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    except HTTPException:
+        # Intentional verifier decisions (401 invalid/revoked, 503 AUTH_UNAVAILABLE) pass through unchanged.
+        raise
+    except Exception as e:
+        # Unexpected verifier failure: internal error, never a credential rejection.
+        logger.error("[AUTH] token verification failed unexpectedly: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Authentication error")
     if not decoded_token:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     firebase_uid = decoded_token.get("uid")
     if not firebase_uid:
         raise HTTPException(status_code=401, detail="Invalid token payload")
-    user = await db.users.find_one({"firebaseUid": firebase_uid})
+    try:
+        user = await db.users.find_one({"firebaseUid": firebase_uid})
+    except PyMongoError as e:
+        logger.error("[AUTH] user lookup unavailable: %s", type(e).__name__)
+        raise HTTPException(status_code=503, detail="DATABASE_UNAVAILABLE")
+    except Exception as e:
+        logger.error("[AUTH] user lookup failed unexpectedly: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Authentication error")
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     if user.get("accountStatus") == "deleted":
@@ -178,7 +203,12 @@ async def authenticate_user(db, verify_token_func, authorization: str) -> dict:
                     )
             except HTTPException:
                 raise
+            except PyMongoError as e:
+                logger.error("[EMPLOYEE_GUARD] subscription lookup unavailable: %s", type(e).__name__)
+                raise HTTPException(status_code=503, detail="DATABASE_UNAVAILABLE")
             except Exception as e:
-                logger.warning(f"[EMPLOYEE_GUARD] Error checking employee limits: {e}")
+                # Eligibility could not be verified: never let authentication continue.
+                logger.error("[EMPLOYEE_GUARD] subscription check failed unexpectedly: %s", type(e).__name__)
+                raise HTTPException(status_code=500, detail="Employee subscription check failed")
     
     return user
