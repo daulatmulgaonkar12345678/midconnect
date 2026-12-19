@@ -98,7 +98,7 @@ test('product with no timestamp has no lastmod (never invented)', async () => {
 test('category without a timestamp has no lastmod', async () => {
   const restore = mockBackend({
     products: [],
-    categories: [{ _id: 'c1', name: 'Pumps', slug: 'pumps' }],
+    categories: [{ _id: 'c1', name: 'Pumps', slug: 'pumps', productCount: 2 }],
   });
   try {
     const entries = await sitemap();

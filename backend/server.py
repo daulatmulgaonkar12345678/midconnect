@@ -5004,10 +5004,15 @@ async def get_categories():
             "categoryId": {"$ne": None},
             "productId": {"$in": visible_ids}
         }},
-        # Group by categoryId from listing
+        # Group by categoryId from listing.
+        # productCount (2026-12-19 correction): distinct publicly visible
+        # products in the category, computed exactly as /categories/public does
+        # (one $addToSet of productId, then $size). The sitemap and the category
+        # page both need it to apply the SAME indexability rule.
         {"$group": {
             "_id": "$categoryId",
-            "listingCount": {"$sum": 1}
+            "listingCount": {"$sum": 1},
+            "productIds": {"$addToSet": "$productId"}
         }},
         # Lookup category details
         {"$lookup": {
@@ -5026,7 +5031,8 @@ async def get_categories():
             "description": "$category.description",
             "icon": "$category.icon",
             "image": "$category.image",
-            "listingCount": 1
+            "listingCount": 1,
+            "productCount": {"$size": "$productIds"}
         }},
         {"$sort": {"name": 1}}
     ]
@@ -5056,7 +5062,16 @@ async def get_all_categories():
         serialized = serialize_mongo_doc(cat)
         serialized['isActive'] = True  # Only active categories reach here
         result.append(serialized)
-    return result
+
+    # P1 (2026-12-19 correction): same read-time slug derivation as
+    # /categories and /categories/public, so a category that currently has NO
+    # publicly visible products still has a canonical URL. Without this the
+    # category page cannot resolve such a category and would 404 instead of
+    # serving 200 with `noindex, follow`. Additive only: no database write, a
+    # persisted slug wins, and no category is added to or removed from this
+    # response.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(result)
 
 
 @api_router.get("/categories/public")

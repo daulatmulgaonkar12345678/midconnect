@@ -42,9 +42,9 @@ const id = (n) => n.toString(16).padStart(24, '0');
 
 test('every eligible category with a valid slug is included exactly once', () => {
   const { records, report } = buildCategorySitemapRecords([
-    { _id: id(1), name: 'Pumps', slug: 'pumps', updatedAt: '2026-01-02T00:00:00Z' },
-    { _id: id(2), name: 'Safety Products', slug: 'safety-products' },
-    { _id: id(3), name: 'VFD 2', slug: 'vfd-2' },
+    { _id: id(1), name: 'Pumps', slug: 'pumps', updatedAt: '2026-01-02T00:00:00Z', productCount: 4 },
+    { _id: id(2), name: 'Safety Products', slug: 'safety-products', productCount: 1 },
+    { _id: id(3), name: 'VFD 2', slug: 'vfd-2', productCount: 2 },
   ]);
   assert.deepEqual(records.map((r) => r.slug), ['pumps', 'safety-products', 'vfd-2']);
   assert.equal(report.included, 3);
@@ -54,10 +54,10 @@ test('every eligible category with a valid slug is included exactly once', () =>
 
 test('a missing slug (absent, null or empty) is reported and no URL is invented', () => {
   const { records, report } = buildCategorySitemapRecords([
-    { _id: id(1), name: 'Pumps', slug: 'pumps' },
-    { _id: id(2), name: 'Cable Glands' },
-    { _id: id(3), name: 'Fans', slug: null },
-    { _id: id(4), name: 'Valves', slug: '' },
+    { _id: id(1), name: 'Pumps', slug: 'pumps', productCount: 3 },
+    { _id: id(2), name: 'Cable Glands', productCount: 1 },
+    { _id: id(3), name: 'Fans', slug: null, productCount: 1 },
+    { _id: id(4), name: 'Valves', slug: '', productCount: 1 },
   ]);
   assert.deepEqual(records.map((r) => r.slug), ['pumps']);
   assert.equal(report.complete, false);
@@ -87,9 +87,9 @@ test('a 24-hex ObjectId-like slug is invalid, since it would collide with /categ
 
 test('duplicate slugs emit no URL for any holder and every holder is reported', () => {
   const { records, report } = buildCategorySitemapRecords([
-    { _id: id(1), name: 'Pumps A', slug: 'pumps' },
-    { _id: id(2), name: 'Pumps B', slug: 'pumps' },
-    { _id: id(3), name: 'Valves', slug: 'valves' },
+    { _id: id(1), name: 'Pumps A', slug: 'pumps', productCount: 2 },
+    { _id: id(2), name: 'Pumps B', slug: 'pumps', productCount: 3 },
+    { _id: id(3), name: 'Valves', slug: 'valves', productCount: 1 },
   ]);
   assert.deepEqual(records.map((r) => r.slug), ['valves']);
   const dupes = report.issues.filter((i) => i.kind === 'duplicate_slug');
@@ -99,9 +99,9 @@ test('duplicate slugs emit no URL for any holder and every holder is reported', 
 
 test('inactive categories are excluded silently and counted, not reported as errors', () => {
   const { records, report } = buildCategorySitemapRecords([
-    { _id: id(1), name: 'Old', slug: 'old', isActive: false },
-    { _id: id(2), name: 'Live', slug: 'live', isActive: true },
-    { _id: id(3), name: 'Unset active flag', slug: 'unset-flag' },
+    { _id: id(1), name: 'Old', slug: 'old', isActive: false, productCount: 2 },
+    { _id: id(2), name: 'Live', slug: 'live', isActive: true, productCount: 2 },
+    { _id: id(3), name: 'Unset active flag', slug: 'unset-flag', productCount: 2 },
   ]);
   assert.deepEqual(records.map((r) => r.slug), ['live', 'unset-flag']);
   assert.equal(report.excludedInactive, 1);
@@ -121,6 +121,7 @@ test('a source at the API row limit is flagged as possibly truncated', () => {
     _id: id(i + 1),
     name: `Cat ${i}`,
     slug: `cat-${i}`,
+    productCount: 1,
   }));
   const { report } = buildCategorySitemapRecords(rows);
   assert.equal(report.complete, false);
@@ -160,8 +161,8 @@ const categoryUrls = async () =>
 
 test('sitemap() emits valid category URLs and logs missing slugs as an error', async () => {
   seed([
-    { _id: id(1), name: 'Pumps', slug: 'pumps' },
-    { _id: id(2), name: 'Cable Glands' },
+    { _id: id(1), name: 'Pumps', slug: 'pumps', productCount: 2 },
+    { _id: id(2), name: 'Cable Glands', productCount: 1 },
   ]);
   const errors = [];
   const original = console.error;
@@ -202,9 +203,9 @@ test('sitemap() fails the route in strict mode when completeness cannot be guara
 
 test('sitemap() keeps publishing valid categories in non-strict mode even with issues', async () => {
   seed([
-    { _id: id(1), name: 'Pumps A', slug: 'pumps' },
-    { _id: id(2), name: 'Pumps B', slug: 'pumps' },
-    { _id: id(3), name: 'Fans', slug: 'fans' },
+    { _id: id(1), name: 'Pumps A', slug: 'pumps', productCount: 2 },
+    { _id: id(2), name: 'Pumps B', slug: 'pumps', productCount: 3 },
+    { _id: id(3), name: 'Fans', slug: 'fans', productCount: 1 },
   ]);
   const original = console.error;
   console.error = () => {};

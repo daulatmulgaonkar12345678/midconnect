@@ -47,7 +47,7 @@ const apiData = new Map([
     // (a guessed name-slug would not resolve once /categories/{slug}
     // answers 404 for unknown slugs).
     categories: [
-      { name: 'Circuit Breakers', slug: 'circuit-breakers' },
+      { name: 'Circuit Breakers', slug: 'circuit-breakers', productCount: 2 },
       { name: 'Industrial Pumps' },
     ],
   }],

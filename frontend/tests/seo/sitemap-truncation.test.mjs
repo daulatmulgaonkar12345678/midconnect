@@ -131,7 +131,7 @@ function seedApi({ products = [], categories = [], pairs = [] } = {}) {
 test('sitemap() returns static + eligible URLs with no truncation', async () => {
   seedApi({
     products: [{ productSlug: 'abb-contactor' }, { productSlug: '' }],
-    categories: [{ name: 'Circuit Breakers', slug: 'circuit-breakers' }, { name: 'Pumps' }],
+    categories: [{ name: 'Circuit Breakers', slug: 'circuit-breakers', productCount: 2 }, { name: 'Pumps', productCount: 1 }],
     pairs: [
       { productSlug: 'abb-contactor', citySlug: 'mumbai', cityEligible: true, priceEligible: true, suppliersEligible: true },
       { productSlug: 'never', citySlug: 'delhi', cityEligible: false, priceEligible: true, suppliersEligible: true },
