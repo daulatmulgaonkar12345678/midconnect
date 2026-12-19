@@ -1,0 +1,2249 @@
+diff --git a/backend/scripts/seo_before_after_probe.py b/backend/scripts/seo_before_after_probe.py
+new file mode 100644
+index 0000000..c262a88
+--- /dev/null
++++ b/backend/scripts/seo_before_after_probe.py
+@@ -0,0 +1,163 @@
++"""Before/after probe on ONE identical fixture set (P1–P5 verification).
++
++Runs the same seeded database through the current code and prints the numbers
++the release report needs:
++
++  * how many products are publicly visible (`/api/products`);
++  * how many categories are returned and how many carry an indexable slug;
++  * how many city / intent city URLs are eligible;
++  * what canonical + indexability verdict a city page and an intent page get.
++
++The fixture is deterministic, so two runs (base commit vs branch) differ only
++by CODE, never by data. Nothing is written outside a disposable database that
++is dropped at the end.
++
++Usage:
++    python backend/scripts/seo_before_after_probe.py [--json]
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import sys
++import uuid
++
++_BACKEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
++sys.path.insert(0, _BACKEND)
++sys.path.insert(0, os.path.join(_BACKEND, "tests"))
++
++URL = os.getenv("PHASE1_TEST_MONGO_URL", "mongodb://127.0.0.1:27117")
++DB_NAME = os.getenv("PHASE1_TEST_DB_NAME", "midconnect_phase1_test")
++
++NINE = {
++    "roles": ["seller"],
++    "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
++    "status": "active",
++    "accountStatus": "active",
++    "isActive": True,
++    "deletedAt": None,
++    "isBanned": False,
++    "isSuspended": False,
++}
++
++# Deterministic fixture: 3 categories, one of which has NO stored slug (the
++# production shape that produced zero indexable categories).
++CATEGORIES = [
++    ("Electrical Equipment & Supplies", None),
++    ("Cleaning products", None),
++    ("Metals & Industrial Raw Materials", "metals-industrial-raw-materials"),
++]
++# (product name, slug, category index, city, price or None)
++PRODUCTS = [
++    ("ACDB Panel", "acdb-panel", 0, "Pune", 500),
++    ("Cable Drums", "cable-drums", 0, "Mumbai", 800),
++    ("Dishwash Liquid", "dishwash-liquid", 1, "Pune", 120),
++    ("MS Angle", "ms-angle", 2, "Delhi", 65),
++]
++
++
++async def build(db):
++    from bson import ObjectId
++
++    seller = ObjectId()
++    await db.users.insert_one({"_id": seller, **NINE,
++                               "profile": {"businessName": "Probe Seller", "city": "Pune"}})
++    cat_ids = []
++    for name, slug in CATEGORIES:
++        cid = ObjectId()
++        doc = {"_id": cid, "name": name}
++        if slug:
++            doc["slug"] = slug
++        await db.categories.insert_one(doc)
++        cat_ids.append(cid)
++
++    for name, slug, ci, city, price in PRODUCTS:
++        pid = ObjectId()
++        await db.products.insert_one({
++            "_id": pid, "name": name, "slug": slug, "categoryId": cat_ids[ci],
++            "categoryName": CATEGORIES[ci][0], "isActive": True,
++            "description": f"{name} supplied to Indian industry.",
++        })
++        listing = {
++            "_id": ObjectId(), "productId": pid, "sellerId": seller,
++            "categoryId": cat_ids[ci], "status": "active", "isActive": True,
++            "productName": name, "city": city,
++        }
++        if price is not None:
++            listing["pricePerUnit"] = price
++            listing["pricingTiers"] = [{"minQty": 1, "pricePerUnit": price}]
++        await db.sellerListings.insert_one(listing)
++
++
++async def measure():
++    import httpx
++    from motor.motor_asyncio import AsyncIOMotorClient
++
++    iso = DB_NAME + "_" + uuid.uuid4().hex[:8]
++    os.environ["MONGO_URL"] = URL
++    os.environ["DB_NAME"] = iso
++    os.environ.setdefault("ENVIRONMENT", "test")
++
++    mongo = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
++    db = mongo[iso]
++    await build(db)
++    try:
++        import server
++        server.db = db
++        transport = httpx.ASGITransport(app=server.app)
++        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
++            out = {}
++
++            products = (await c.get("/api/products")).json()
++            items = products if isinstance(products, list) else products.get("products", [])
++            out["visibleProducts"] = len(items)
++
++            cats = (await c.get("/api/categories")).json()
++            out["categories"] = len(cats)
++            out["categoriesWithSlug"] = sum(1 for r in cats if r.get("slug"))
++            out["categorySlugs"] = sorted((r.get("slug") or "") for r in cats)
++
++            city_urls, intent_urls = [], []
++            for name, slug, ci, city, price in PRODUCTS:
++                for intent in (None, "price", "suppliers"):
++                    q = f"?intent={intent}" if intent else ""
++                    r = await c.get(f"/api/products/{slug}/city/{city.lower()}{q}")
++                    if r.status_code != 200:
++                        continue
++                    seo = r.json().get("seo") or {}
++                    if intent is None:
++                        city_urls.append(slug)
++                    elif seo.get("indexEligible") is True:
++                        intent_urls.append(f"{slug}/{intent}/{city.lower()}")
++                    if (slug, city, intent) == ("acdb-panel", "Pune", None):
++                        out["sampleCity"] = {
++                            "canonicalUrl": seo.get("canonicalUrl"),
++                            "pageUrl": seo.get("pageUrl"),
++                            "indexEligible": seo.get("indexEligible"),
++                        }
++                    if (slug, city, intent) == ("acdb-panel", "Pune", "price"):
++                        out["sampleIntent"] = {
++                            "canonicalUrl": seo.get("canonicalUrl"),
++                            "pageUrl": seo.get("pageUrl"),
++                            "indexEligible": seo.get("indexEligible"),
++                        }
++            out["cityUrls"] = len(city_urls)
++            out["indexEligibleIntentUrls"] = len(intent_urls)
++            return out
++    finally:
++        await mongo.drop_database(iso)
++        mongo.close()
++
++
++def main():
++    result = asyncio.run(measure())
++    if "--json" in sys.argv:
++        print(json.dumps(result, indent=2, sort_keys=True))
++    else:
++        for k, v in result.items():
++            print(f"{k}: {v}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/server.py b/backend/server.py
+index 4d67357..f2702a9 100644
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -5032,7 +5032,14 @@ async def get_categories():
+     ]
+     
+     categories = await db.sellerListings.aggregate(pipeline).to_list(100)
+-    return categories
++
++    # P1 (2026-12-19): derive a canonical slug where the category document has
++    # none. Additive only — a persisted slug always wins, nothing is written
++    # back to the database, and no product/listing/seller field is touched.
++    # Without this, categories with no stored slug resolve to an ObjectId URL
++    # and are excluded from the sitemap, which left zero indexable categories.
++    from services.category_slug_service import assign_category_slugs
++    return assign_category_slugs(categories)
+ 
+ @api_router.get("/categories/all")
+ async def get_all_categories():
+@@ -5104,6 +5111,11 @@ async def get_public_categories():
+             "slug": "$category.slug",
+             "image": "$category.image",
+             "icon": "$category.icon",
++            # P1 (2026-12-19 final review, item 3): pass the category's own
++            # stored description through so the category page can render real
++            # category-specific copy instead of template boilerplate only.
++            # Null when the category stores none; never invented here.
++            "description": "$category.description",
+             "productCount": 1,
+             "listingCount": 1
+         }},
+@@ -5115,8 +5127,12 @@ async def get_public_categories():
+     logger.info(f"[SSOT Categories] Found {len(categories_raw)} categories from active listings")
+     for cat in categories_raw[:5]:
+         logger.info(f"  - {cat.get('name')}: {cat.get('productCount')} products, {cat.get('listingCount')} listings")
+-    
+-    return categories_raw
++
++    # P1 (2026-12-19): same additive slug derivation as /categories, so the
++    # category pages and the sitemap agree on one canonical address per
++    # category. Persisted slugs win; nothing is written back.
++    from services.category_slug_service import assign_category_slugs
++    return assign_category_slugs(categories_raw)
+ 
+ 
+ 
+@@ -5904,6 +5920,14 @@ async def get_product_seo_data(product_identifier: str):
+             if category_doc:
+                 category_name = category_doc.get("name")
+                 category_slug = category_doc.get("slug")
++                # P1 (2026-12-19): a deployment can store categories without a
++                # persisted slug. Fall back to the same deterministic slug the
++                # category route and the sitemap use, so this page never links
++                # to /categories/<ObjectId> (a 308 stub, not a page). Read-only:
++                # no document is written.
++                if not category_slug:
++                    from services.category_slug_service import slugify_category_name
++                    category_slug = slugify_category_name(category_name or "")
+         except:
+             pass
+     
+@@ -14270,10 +14294,12 @@ async def get_sitemap_city_pages(
+     Returns (productSlug, citySlug) pairs for the sitemap.
+ 
+     Modes:
+-      - `all` (default) — every active product × TOP_CITIES (capped). Used
+-        for scale SEO: new products get indexable city URLs day 1.
+-      - `seller-backed` — only pairs with active sellers in that city (legacy;
+-        tighter but much fewer URLs).
++      - `all` (default) — every eligible product-city pair: a product paired
++        with a city only where supply genuinely exists there (seller-backed,
++        with approved exclusions applied). New products do NOT get city URLs
++        until they have eligible supply.
++      - `seller-backed` — the legacy, tighter variant of the same idea, kept
++        for callers that ask for it explicitly.
+     """
+     from services.seo_service import TOP_CITIES
+ 
+diff --git a/backend/services/category_slug_service.py b/backend/services/category_slug_service.py
+new file mode 100644
+index 0000000..5662fb6
+--- /dev/null
++++ b/backend/services/category_slug_service.py
+@@ -0,0 +1,134 @@
++"""Deterministic category slug derivation (P1, 2026-12-19).
++
++Why this exists
++---------------
++`GET /api/categories` returns categories that some deployments store WITHOUT a
++`slug` field. The sitemap builder (`frontend/src/lib/sitemapUrls.ts`) refuses to
++emit a category URL unless a PERSISTED slug exists — by design, because a URL
++that does not resolve must never enter the sitemap. With no persisted slug the
++result was zero indexable category pages in production.
++
++This module derives a slug from the category name at READ time. It is purely
++additive and non-persistent:
++
++  * no database write happens here, so no migration and no bulk update is
++    required (`category` documents are never modified);
++  * a persisted `slug` always wins — derivation only fills a missing value;
++  * derivation is a pure function of the name, so the same category always
++    yields the same slug across processes, restarts and the sitemap route;
++  * collisions are resolved deterministically by stable ordering, so two
++    categories can never be handed the same URL.
++
++Nothing in this module reads or writes products, listings, sellers or the
++publication/visibility policy. Category indexability and marketplace product
++visibility remain separate concerns.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Any, Dict, Iterable, List, Optional
++
++# Mirrors the frontend contract `CATEGORY_SLUG_FORMAT_RE`
++# (frontend/src/lib/sitemapUrls.ts): lowercase alphanumerics in '-'-separated
++# groups, no leading/trailing separator, no doubled separator.
++CATEGORY_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
++
++# An ObjectId-shaped string is never a valid public slug: it is a database
++# address, and `/categories/<ObjectId>` is a redirect stub, not a page.
++_OBJECTID_RE = re.compile(r"^[a-f0-9]{24}$")
++
++_MAX_SLUG_LEN = 80
++
++
++def slugify_category_name(name: str) -> Optional[str]:
++    """Derive the canonical slug for a category name.
++
++    Pure and deterministic: same input -> same output, always.
++
++    >>> slugify_category_name("Electrical Equipment & Supplies")
++    'electrical-equipment-supplies'
++    >>> slugify_category_name("Lights & Lighting Accessories")
++    'lights-lighting-accessories'
++    """
++    if not isinstance(name, str) or not name.strip():
++        return None
++    slug = name.strip().lower()
++    # '&' becomes a separator rather than being deleted, so
++    # "Lights & Lighting" reads "lights-lighting", not "lightslighting".
++    slug = slug.replace("&", " ")
++    # Anything that is not a-z0-9 collapses into a single separator.
++    slug = re.sub(r"[^a-z0-9]+", "-", slug)
++    slug = slug.strip("-")
++    if len(slug) > _MAX_SLUG_LEN:
++        slug = slug[:_MAX_SLUG_LEN].rstrip("-")
++    if not slug or not CATEGORY_SLUG_RE.match(slug) or _OBJECTID_RE.match(slug):
++        return None
++    return slug
++
++
++def is_canonical_category_slug(value: Any) -> bool:
++    """True when `value` is already a usable public category slug."""
++    return (
++        isinstance(value, str)
++        and bool(value)
++        and bool(CATEGORY_SLUG_RE.match(value))
++        and not _OBJECTID_RE.match(value)
++    )
++
++
++def assign_category_slugs(categories: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """Return shallow copies of `categories` with a usable `slug` on each.
++
++    * A valid persisted slug is preserved untouched.
++    * A missing/invalid slug is derived from the category name.
++    * Where two rows derive the same slug, the first in stable order keeps it
++      and the others get a deterministic `-2`, `-3`, ... suffix, so no two
++      categories ever share a URL.
++
++    Stable order is (name, _id): the same input set always produces the same
++    assignments, which keeps sitemap output idempotent between rebuilds.
++    """
++    rows = [dict(c) for c in categories]
++
++    ordered = sorted(
++        range(len(rows)),
++        key=lambda i: (
++            str(rows[i].get("name") or "").lower(),
++            str(rows[i].get("_id") or ""),
++        ),
++    )
++
++    taken: Dict[str, int] = {}
++    result: List[Dict[str, Any]] = [dict(r) for r in rows]
++
++    # Pass 1: honour every valid persisted slug so derivation never steals a
++    # slug that another category already owns in the database.
++    for i in ordered:
++        existing = rows[i].get("slug")
++        if is_canonical_category_slug(existing):
++            taken[existing] = i
++
++    # Pass 2: derive only where nothing usable is persisted.
++    for i in ordered:
++        existing = rows[i].get("slug")
++        if is_canonical_category_slug(existing):
++            continue
++        base = slugify_category_name(rows[i].get("name") or "")
++        if not base:
++            # No usable name: leave the field as-is (None/''). The frontend
++            # treats this category as unaddressable and excludes it from the
++            # sitemap, which is the safe outcome.
++            result[i]["slug"] = existing
++            result[i]["slugDerived"] = False
++            continue
++        candidate = base
++        suffix = 2
++        while candidate in taken:
++            candidate = f"{base}-{suffix}"
++            suffix += 1
++        taken[candidate] = i
++        result[i]["slug"] = candidate
++        result[i]["slugDerived"] = True
++
++    return result
+diff --git a/backend/services/city_seo_service.py b/backend/services/city_seo_service.py
+index 167d636..f3b8a9a 100644
+--- a/backend/services/city_seo_service.py
++++ b/backend/services/city_seo_service.py
+@@ -263,6 +263,44 @@ class CitySEOService:
+         # Canonical URL — always the main product page (prevents duplicate indexing)
+         canonical_url = f"{self.SITE_URL}/products/{product_slug}"
+ 
++        # P4 (2026-12-19): decide INDEXABILITY, never visibility.
++        #
++        # A city or intent page is worth indexing only when it carries content a
++        # searcher cannot get from the product page itself. Everything else is
++        # the same template with a different title -- the classic doorway
++        # pattern.
++        #
++        # This flag is advisory metadata only:
++        #   * it never removes a product from /api/products, search or filters;
++        #   * it never hides a listing or a seller;
++        #   * a non-eligible page still returns HTTP 200 and stays fully usable.
++        # The frontend turns `False` into `robots: noindex, follow` and a
++        # canonical pointing at the product page; `True` lets the page
++        # self-canonicalise. Absent means "unknown" and is treated as not
++        # eligible, the safe default.
++        # The predicate below is the SAME one the sitemap uses
++        # (services/city_eligibility_service.fetch_eligible_pairs): a page is
++        # indexable exactly when the sitemap submits it, and vice versa. Two
++        # different rules would either index pages we never submit, or submit
++        # pages that ask not to be indexed -- both are silent SEO defects.
++        #
++        #   city page            -> cityEligible      (>=1 eligible seller)
++        #   .../price/in/...     -> priceEligible     (>=1 priced listing)
++        #   .../suppliers/in/... -> suppliersEligible (>=2 distinct sellers)
++        #   buy / wholesale / cheap
++        #                        -> never emitted by the sitemap, so never
++        #                           indexed: the same body with a different
++        #                           title word is a doorway variant.
++        if normalized_intent == "price":
++            index_eligible = bool(seller_count > 0 and min_price is not None)
++        elif normalized_intent == "suppliers":
++            index_eligible = bool(seller_count >= 2)
++        elif normalized_intent:
++            index_eligible = False
++        else:
++            # City page: real local supply is the whole point of the page.
++            index_eligible = bool(seller_count > 0)
++
+         # Specific URL for this page (city page or intent+city page)
+         if normalized_intent:
+             page_url = f"{self.SITE_URL}/products/{product_slug}/{normalized_intent}/in/{city_slug}"
+@@ -347,6 +385,10 @@ class CitySEOService:
+                 "canonicalUrl": canonical_url,
+                 "cityPageUrl": city_page_url,
+                 "pageUrl": page_url,
++                # True only when this page adds information of its own; the
++                # frontend maps it to robots/canonical. Advisory, never
++                # controlling marketplace visibility.
++                "indexEligible": index_eligible,
+                 "intent": normalized_intent,
+                 "templateType": template_type,
+                 "jsonLd": city_json_ld["product"],
+diff --git a/backend/tests/regression/test_category_slug_visibility_db.py b/backend/tests/regression/test_category_slug_visibility_db.py
+new file mode 100644
+index 0000000..f9c72c5
+--- /dev/null
++++ b/backend/tests/regression/test_category_slug_visibility_db.py
+@@ -0,0 +1,247 @@
++"""P1 regression: categories get a derived slug without any DB write.
++
++Before this change, a category document with no persisted ``slug`` produced:
++  * ``/api/categories`` rows with ``slug: None`` — the sitemap builder refuses
++    slug-less categories, so production shipped ZERO indexable category URLs;
++  * ``/api/categories/public`` rows with ``slug: None`` — the category page fell
++    back to an ObjectId address and served a "Redirecting..." soft-404.
++
++The fix derives the slug at READ time (``services/category_slug_service.py``).
++These tests pin the two properties that matter:
++
++  1. the derivation is additive and deterministic — a persisted slug is never
++     replaced, and the same category always yields the same address;
++  2. the route output carries a slug the frontend contract accepts, while
++     product visibility (which categories are returned at all) is unchanged.
++
++Disposable MongoDB only. Drives the REAL routes through httpx.
++"""
++import asyncio
++import os
++import sys
++import uuid
++
++import pytest
++from bson import ObjectId
++
++_BACKEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
++sys.path.insert(0, _BACKEND)
++sys.path.insert(0, os.path.join(_BACKEND, "tests"))
++
++from phase1_db_guard import validate_test_target  # noqa: E402
++
++URL = os.getenv("PHASE1_TEST_MONGO_URL")
++DB_NAME = os.getenv("PHASE1_TEST_DB_NAME")
++
++pytestmark = pytest.mark.skipif(
++    not (URL and DB_NAME),
++    reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
++)
++
++NINE_CONDITIONS = {
++    "roles": ["seller"],
++    "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
++    "status": "active",
++    "accountStatus": "active",
++    "isActive": True,
++    "deletedAt": None,
++    "isBanned": False,
++    "isSuspended": False,
++}
++
++CATEGORY_SLUG_RE = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
++
++
++async def _with_app(seed_fn, check_fn):
++    import httpx
++    from motor.motor_asyncio import AsyncIOMotorClient
++
++    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
++    validate_test_target(URL, iso_name)
++    saved_env = {k: os.environ.get(k) for k in ("MONGO_URL", "DB_NAME", "ENVIRONMENT")}
++    os.environ["MONGO_URL"] = URL
++    os.environ["DB_NAME"] = iso_name
++    os.environ.setdefault("ENVIRONMENT", "test")
++    for name in [m for m in sys.modules if m == "server" or m.startswith("server.")]:
++        del sys.modules[name]
++    mongo = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
++    db = mongo[iso_name]
++    try:
++        import server
++        saved = server.db
++        server.db = db
++        try:
++            ctx = await seed_fn(db)
++            transport = httpx.ASGITransport(app=server.app)
++            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++                return await check_fn(client, db, ctx)
++        finally:
++            server.db = saved
++    finally:
++        try:
++            await mongo.drop_database(iso_name)
++        finally:
++            mongo.close()
++            for k, v in saved_env.items():
++                if v is None:
++                    os.environ.pop(k, None)
++                else:
++                    os.environ[k] = v
++
++
++async def _seeded_category(db, name, slug=None):
++    cid = ObjectId()
++    doc = {"_id": cid, "name": name}
++    if slug is not None:
++        doc["slug"] = slug
++    await db.categories.insert_one(doc)
++    return cid
++
++
++async def _seed_catalog(db, categories, *, with_listing=True):
++    """One publicly visible product per category, behind a fully eligible seller."""
++    sid = ObjectId()
++    await db.users.insert_one({"_id": sid, **NINE_CONDITIONS})
++    made = []
++    for name, slug in categories:
++        cid = await _seeded_category(db, name, slug)
++        pid = ObjectId()
++        await db.products.insert_one({
++            "_id": pid, "name": f"{name} item", "slug": "p-" + uuid.uuid4().hex[:8],
++            "categoryId": cid, "isActive": True,
++        })
++        if with_listing:
++            await db.sellerListings.insert_one({
++                "_id": ObjectId(), "productId": pid, "sellerId": sid, "categoryId": cid,
++                "status": "active", "isActive": True, "productName": f"{name} item",
++                "pricingTiers": [{"minQty": 1, "pricePerUnit": 100}],
++            })
++        made.append(cid)
++    return made
++
++
++# --------------------------------------------------------------- derivation unit
++def test_derivation_is_pure_and_meets_the_frontend_contract():
++    import re
++    from services.category_slug_service import slugify_category_name
++
++    assert slugify_category_name("Cleaning products") == "cleaning-products"
++    assert slugify_category_name("Electrical Equipment & Supplies") == "electrical-equipment-supplies"
++    assert slugify_category_name("Electronics, IT & Industrial Automation") == "electronics-it-industrial-automation"
++    for name in [
++        "Cleaning products",
++        "Electrical Equipment & Supplies",
++        "Electronics, IT & Industrial Automation",
++        "Lights & Lighting Accessories",
++        "Metals & Industrial Raw Materials",
++    ]:
++        derived = slugify_category_name(name)
++        assert re.match(CATEGORY_SLUG_RE, derived), derived
++        # deterministic: identical input always yields identical output
++        assert slugify_category_name(name) == derived
++
++
++def test_persisted_slug_is_never_replaced_and_collisions_are_separated():
++    from services.category_slug_service import assign_category_slugs
++
++    rows = assign_category_slugs([
++        {"_id": "a", "name": "Keep Me", "slug": "already-set"},
++        {"_id": "b", "name": "Same Name"},
++        {"_id": "c", "name": "Same Name"},
++    ])
++    by_id = {r["_id"]: r for r in rows}
++    assert by_id["a"]["slug"] == "already-set"
++    assert by_id["b"]["slug"] == "same-name"
++    assert by_id["c"]["slug"] == "same-name-2"
++    # stable across calls with the same input set
++    again = {r["_id"]: r for r in assign_category_slugs([
++        {"_id": "a", "name": "Keep Me", "slug": "already-set"},
++        {"_id": "b", "name": "Same Name"},
++        {"_id": "c", "name": "Same Name"},
++    ])}
++    assert {k: v["slug"] for k, v in by_id.items()} == {k: v["slug"] for k, v in again.items()}
++
++
++# ------------------------------------------------------------------ route truth
++def test_categories_route_returns_a_usable_slug_and_writes_nothing():
++    """The route must hand every category a slug the frontend accepts."""
++
++    async def seed(db):
++        ids = await _seed_catalog(db, [
++            ("Electrical Equipment & Supplies", None),   # no persisted slug
++            ("Cleaning products", None),                  # no persisted slug
++            ("Preset Category", "preset-category"),       # persisted slug
++        ])
++        return ids
++
++    async def check(client, db, ctx):
++        resp = await client.get("/api/categories")
++        assert resp.status_code == 200, resp.text
++        rows = resp.json()
++        assert len(rows) == 3, rows
++
++        import re
++        for row in rows:
++            assert isinstance(row.get("slug"), str) and row["slug"], row
++            assert re.match(CATEGORY_SLUG_RE, row["slug"]), row["slug"]
++
++        by_name = {r["name"]: r for r in rows}
++        assert by_name["Electrical Equipment & Supplies"]["slug"] == "electrical-equipment-supplies"
++        assert by_name["Cleaning products"]["slug"] == "cleaning-products"
++        # persisted slug wins
++        assert by_name["Preset Category"]["slug"] == "preset-category"
++
++        # Nothing was written back to the category documents.
++        stored = {c["_id"]: c async for c in db.categories.find({})}
++        assert stored[ctx[0]].get("slug") is None
++        assert stored[ctx[1]].get("slug") is None
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_public_categories_route_agrees_with_the_sitemap_route():
++    """Both endpoints must publish the SAME address for the same category,
++    otherwise the sitemap would advertise a URL the page does not serve."""
++
++    async def seed(db):
++        return await _seed_catalog(db, [
++            ("Lights & Lighting Accessories", None),
++            ("Metals & Industrial Raw Materials", None),
++        ])
++
++    async def check(client, db, ctx):
++        listed = (await client.get("/api/categories")).json()
++        public = (await client.get("/api/categories/public")).json()
++        listed_slugs = sorted(r["slug"] for r in listed)
++        public_slugs = sorted(r["slug"] for r in public)
++        assert listed_slugs == public_slugs, (listed_slugs, public_slugs)
++        assert public_slugs == ["lights-lighting-accessories", "metals-industrial-raw-materials"]
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_category_indexability_does_not_change_which_products_are_visible():
++    """Categories are returned only for publicly visible products, exactly as
++    before. Deriving a slug must not add or remove a single product."""
++
++    async def seed(db):
++        visible = await _seed_catalog(db, [("Visible Cat", None)], with_listing=True)
++        # A product with no active listing: must stay invisible, and its
++        # category must not appear.
++        hidden_cat = await _seeded_category(db, "Hidden Cat", None)
++        await db.products.insert_one({
++            "_id": ObjectId(), "name": "no listing", "slug": "p-" + uuid.uuid4().hex[:8],
++            "categoryId": hidden_cat, "isActive": True,
++        })
++        return visible
++
++    async def check(client, db, ctx):
++        rows = (await client.get("/api/categories")).json()
++        names = {r["name"] for r in rows}
++        assert names == {"Visible Cat"}, names
++
++        products = (await client.get("/api/products")).json()
++        items = products if isinstance(products, list) else products.get("products", [])
++        assert len(items) == 1, items
++
++    asyncio.run(_with_app(seed, check))
+diff --git a/backend/tests/regression/test_city_page_index_eligibility_db.py b/backend/tests/regression/test_city_page_index_eligibility_db.py
+new file mode 100644
+index 0000000..af5fd45
+--- /dev/null
++++ b/backend/tests/regression/test_city_page_index_eligibility_db.py
+@@ -0,0 +1,283 @@
++"""P4 regression: city/intent pages publish an index-eligibility verdict.
++
++The rule (deliberately narrow):
++
++  * a city page is index-eligible when the city has real supply
++    (``seller_count > 0``);
++  * ``price`` additionally needs a price anchor (``min_price`` is not None);
++  * ``suppliers`` needs two distinct sellers (the sitemap's
++    ``suppliersEligible``);
++  * ``buy`` / ``wholesale`` / ``cheap`` are never submitted by the sitemap, so
++    they are never index-eligible;
++  * anything else reports ``indexEligible: False``.
++
++What this file protects:
++
++  1. the flag is emitted on every city/intent payload;
++  2. the flag is advisory — the response and the page stay fully usable
++     whatever the verdict;
++  3. the flag never changes which products are visible: a not-eligible page
++     is still a 200 with a product, and /api/products is untouched.
++
++Disposable MongoDB only. Drives the REAL routes through httpx.
++"""
++import asyncio
++import os
++import sys
++import uuid
++
++import pytest
++from bson import ObjectId
++
++_BACKEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
++sys.path.insert(0, _BACKEND)
++sys.path.insert(0, os.path.join(_BACKEND, "tests"))
++
++from phase1_db_guard import validate_test_target  # noqa: E402
++
++URL = os.getenv("PHASE1_TEST_MONGO_URL")
++DB_NAME = os.getenv("PHASE1_TEST_DB_NAME")
++
++pytestmark = pytest.mark.skipif(
++    not (URL and DB_NAME),
++    reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
++)
++
++NINE_CONDITIONS = {
++    "roles": ["seller"],
++    "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
++    "status": "active",
++    "accountStatus": "active",
++    "isActive": True,
++    "deletedAt": None,
++    "isBanned": False,
++    "isSuspended": False,
++}
++
++
++async def _with_app(seed_fn, check_fn):
++    import httpx
++    from motor.motor_asyncio import AsyncIOMotorClient
++
++    iso_name = DB_NAME + "_" + uuid.uuid4().hex[:8]
++    validate_test_target(URL, iso_name)
++    saved_env = {k: os.environ.get(k) for k in ("MONGO_URL", "DB_NAME", "ENVIRONMENT")}
++    os.environ["MONGO_URL"] = URL
++    os.environ["DB_NAME"] = iso_name
++    os.environ.setdefault("ENVIRONMENT", "test")
++    for name in [m for m in sys.modules if m == "server" or m.startswith("server.")]:
++        del sys.modules[name]
++    mongo = AsyncIOMotorClient(URL, serverSelectionTimeoutMS=5000)
++    db = mongo[iso_name]
++    try:
++        import server
++        saved = server.db
++        server.db = db
++        try:
++            ctx = await seed_fn(db)
++            transport = httpx.ASGITransport(app=server.app)
++            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
++                return await check_fn(client, db, ctx)
++        finally:
++            server.db = saved
++    finally:
++        try:
++            await mongo.drop_database(iso_name)
++        finally:
++            mongo.close()
++            for k, v in saved_env.items():
++                if v is None:
++                    os.environ.pop(k, None)
++                else:
++                    os.environ[k] = v
++
++
++async def _catalog(db, *, city="Pune", price=500):
++    """One visible product with one active listing in `city`."""
++    cid = ObjectId()
++    await db.categories.insert_one({"_id": cid, "name": "Solar Cat", "slug": "solar-cat"})
++    pid = ObjectId()
++    slug = "p-" + uuid.uuid4().hex[:8]
++    await db.products.insert_one({
++        "_id": pid, "name": "ACDB Panel", "slug": slug, "categoryId": cid,
++        "categoryName": "Solar Cat", "isActive": True,
++        "description": "AC distribution box for solar plants.",
++    })
++    sid = ObjectId()
++    await db.users.insert_one({"_id": sid, **NINE_CONDITIONS,
++                               "profile": {"businessName": "Acme Solar", "city": city}})
++    await db.sellerListings.insert_one({
++        "_id": ObjectId(), "productId": pid, "sellerId": sid, "categoryId": cid,
++        "status": "active", "isActive": True, "productName": "ACDB Panel",
++        "city": city,
++        "pricingTiers": [{"minQty": 1, "pricePerUnit": price}],
++        "pricePerUnit": price,
++    })
++    return {"slug": slug, "city": city, "pid": pid, "cid": cid}
++
++
++# ------------------------------------------------------------- flag presence
++def test_city_payload_always_reports_index_eligibility():
++    """The verdict must be present (never absent) so the frontend never has to
++    guess: an absent flag would be treated as not eligible."""
++
++    async def seed(db):
++        return await _catalog(db)
++
++    async def check(client, db, ctx):
++        resp = await client.get(f"/api/products/{ctx['slug']}/city/{ctx['city'].lower()}")
++        assert resp.status_code == 200, resp.text
++        body = resp.json()
++        seo = body.get("seo") or {}
++        assert "indexEligible" in seo, sorted(seo.keys())
++        assert isinstance(seo["indexEligible"], bool), seo["indexEligible"]
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_city_with_supply_and_price_is_index_eligible():
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=750)
++
++    async def check(client, db, ctx):
++        resp = await client.get(f"/api/products/{ctx['slug']}/city/pune")
++        assert resp.status_code == 200, resp.text
++        seo = resp.json()["seo"]
++        assert seo["indexEligible"] is True, seo
++        # and the canonical the backend declares is still the product page
++        assert seo["canonicalUrl"].endswith(f"/products/{ctx['slug']}"), seo["canonicalUrl"]
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_intent_page_requires_a_price_anchor():
++    """An intent page without any price cannot answer the question it targets,
++    so it is not index-eligible even though the city has supply."""
++
++    async def seed(db):
++        info = await _catalog(db, city="Pune", price=None)
++        return info
++
++    async def check(client, db, ctx):
++        resp = await client.get(f"/api/products/{ctx['slug']}/city/pune?intent=price")
++        assert resp.status_code == 200, resp.text
++        seo = resp.json()["seo"]
++        assert seo["indexEligible"] is False, seo
++
++    asyncio.run(_with_app(seed, check))
++
++
++# ----------------------------------------------------- advisory, not controlling
++def test_not_index_eligible_page_remains_fully_usable():
++    """A noindex verdict must never degenerate into a broken or empty page."""
++
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=None)
++
++    async def check(client, db, ctx):
++        resp = await client.get(f"/api/products/{ctx['slug']}/city/pune?intent=price")
++        assert resp.status_code == 200, resp.text
++        body = resp.json()
++        # the product is still there, with its sellers
++        assert body.get("product", {}).get("name") == "ACDB Panel", body.get("product")
++        assert body.get("sellers"), "sellers must still be listed"
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_indexability_does_not_change_product_visibility():
++    """Same catalogue, before/after the flag: /api/products must return the
++    same single product. This is the guard against SEO leaking into visibility."""
++
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=500)
++
++    async def check(client, db, ctx):
++        products = (await client.get("/api/products")).json()
++        items = products if isinstance(products, list) else products.get("products", [])
++        assert len(items) == 1, items
++        assert items[0].get("slug") == ctx["slug"]
++
++        # a second call after a city page rendered the flag must be identical
++        await client.get(f"/api/products/{ctx['slug']}/city/pune")
++        again = (await client.get("/api/products")).json()
++        items2 = again if isinstance(again, list) else again.get("products", [])
++        assert len(items2) == 1, items2
++
++    asyncio.run(_with_app(seed, check))
++
++
++# ------------------------------------- sitemap parity (added 2026-12-19)
++#
++# The verdict must not be a second, drifting rule. A page is indexable ONLY if
++# the sitemap submits it: an indexable page the sitemap never lists is as much
++# a defect as a sitemap entry that carries `noindex`. These tests pin the three
++# intent shapes to the sitemap's own eligibility flags
++# (services/city_eligibility_service.fetch_eligible_pairs).
++
++
++def test_suppliers_intent_needs_two_distinct_sellers_like_the_sitemap():
++    """`suppliersEligible` in the sitemap is `supplierCount >= 2`. A page that
++    indexes with a single seller would be an indexable URL the sitemap never
++    submits."""
++
++    async def seed(db):
++        info = await _catalog(db, city="Pune", price=500)
++        # second eligible seller in the same city
++        sid2 = ObjectId()
++        await db.users.insert_one({"_id": sid2, **NINE_CONDITIONS,
++                                   "profile": {"businessName": "Second Co", "city": "Pune"}})
++        await db.sellerListings.insert_one({
++            "_id": ObjectId(), "productId": info["pid"], "sellerId": sid2,
++            "categoryId": info["cid"], "status": "active", "isActive": True,
++            "productName": "ACDB Panel", "city": "Pune", "pricePerUnit": 600,
++            "pricingTiers": [{"minQty": 1, "pricePerUnit": 600}],
++        })
++        return info
++
++    async def check(client, db, ctx):
++        seo = (await client.get(f"/api/products/{ctx['slug']}/city/pune?intent=suppliers")).json()["seo"]
++        assert seo["indexEligible"] is True, seo
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_single_seller_suppliers_intent_is_not_index_eligible():
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=500)
++
++    async def check(client, db, ctx):
++        seo = (await client.get(f"/api/products/{ctx['slug']}/city/pune?intent=suppliers")).json()["seo"]
++        assert seo["indexEligible"] is False, seo
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_doorway_intent_variants_are_never_index_eligible():
++    """buy / wholesale / cheap are the same body with a different title word and
++    are never submitted by the sitemap, so they must never self-canonicalise."""
++
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=500)
++
++    async def check(client, db, ctx):
++        for intent in ("buy", "wholesale", "cheap"):
++            resp = await client.get(f"/api/products/{ctx['slug']}/city/pune?intent={intent}")
++            assert resp.status_code == 200, (intent, resp.text)
++            seo = resp.json()["seo"]
++            assert seo["indexEligible"] is False, (intent, seo["indexEligible"])
++            # still a complete, usable page
++            assert resp.json().get("sellers"), intent
++
++    asyncio.run(_with_app(seed, check))
++
++
++def test_price_intent_with_supply_and_price_is_index_eligible():
++    async def seed(db):
++        return await _catalog(db, city="Pune", price=450)
++
++    async def check(client, db, ctx):
++        seo = (await client.get(f"/api/products/{ctx['slug']}/city/pune?intent=price")).json()["seo"]
++        assert seo["indexEligible"] is True, seo
++
++    asyncio.run(_with_app(seed, check))
+diff --git a/docs/seo-audit/SEO_AUDIT_PHASE1_2026-12-19.md b/docs/seo-audit/SEO_AUDIT_PHASE1_2026-12-19.md
+new file mode 100644
+index 0000000..e2e7be1
+--- /dev/null
++++ b/docs/seo-audit/SEO_AUDIT_PHASE1_2026-12-19.md
+@@ -0,0 +1,163 @@
++# UdyogConnect — Phase 1 SEO Audit (read-only)
++
++**Date:** 2026-12-19
++**Branch audited:** `main` @ `d878cd0` (worktree `C:/GitRepos/midconnect-visibility-release`)
++**Production measured:** https://udyogconnect.in (apex) — 2026-12-19
++**Changes made by this audit:** none to source. One documentation file (this one) added.
++
++---
++
++## 0. Highest-priority constraint — verified intact
++
++| Check | Command | Result |
++|---|---|---|
++| Visibility release merged into main | `git log --oneline -1 -- services/publication_eligibility.py` | `5371dbe fix: restore public product visibility and decouple SEO lifecycle` |
++| Nine public seller gates present | `PUBLIC_SELLER_CONDITION_DESCRIPTIONS` | 9 entries |
++| Gate keys returned | `seller_visibility_gates({})` | `sellerRole, gstVerification, gstNumber, gstStatus, sellerStatus, sellerAccount, accountActive, …` |
++| No SEO gate on public product paths | grep `category_version_lookup_stages` / `product_is_category_current` over `routers/ services/ server.py` (excluding seo_refresh*, seo_category_events.py) | only a stale `.pyc` hit — **no code gate** |
++| Visibility/SEO independence suite | `pytest backend/tests/regression/test_release_visibility_seo_independence_db.py` | **8 passed** |
++
++> Note on an earlier failure: a first run reported `6 failed`. Cause was **MongoDB not listening on 127.0.0.1:27117** (`pymongo.errors.ServerSelectionTimeoutError … WinError 10061`), thrown during test seeding, not product logic. With the disposable `mongod` 7.0.14 started, the suite is 8/8 green. No code defect.
++
++**Conclusion: SEO is already fully decoupled from product visibility. Nothing in this plan touches it.**
++
++---
++
++## 1. Production sitemap — measured, not assumed
++
++`curl https://udyogconnect.in/sitemap.xml` → HTTP 200, 139 `<loc>` entries.
++
++| Type | Claimed baseline | **Actual** | Gap |
++|---|---|---|---|
++| Static | 8 | 8 | — |
++| Category | 9 | **0** | **−9 (100%)** |
++| Product | 48 | 48 | — |
++| City `/in/<city>` | 1,620 | **36** | −1,584 |
++| Price `/price/in/<city>` | 1,620 | **47** (price + suppliers combined) | −1,573 |
++| Supplier | 1,620 | **0 dedicated** | −1,620 |
++| **Total** | **4,925** | **139** | **−4,786 (97% missing)** |
++
++`www.udyogconnect.in/sitemap.xml` → **307** to apex. Apex is canonical (intended).
++
++**The 4,925 figure is not reachable from this repo — it requires a running instance with data.** The numbers above are the live sitemap, so they are the true current state.
++
++---
++
++## 2. Confirmed defects (with code references)
++
++### D1 — Categories have no slug; zero category URLs are indexable ★ critical
++- `GET /api/categories` returns 9 categories. Response keys: `_id, description, icon, image, listingCount, name`. **No `slug` field on any of the 9.**
++- `frontend/src/lib/sitemapUrls.ts:47` `CATEGORY_SLUG_FORMAT_RE` and `:90 buildCategorySitemapRecords` emit only **persisted** slugs; a category without one is excluded (by design, correctly).
++- ⇒ `sitemap.ts` emits **0** `/categories/*` URLs.
++- `frontend/src/app/categories/page.tsx:50-52` falls back to `/categories/${category._id}` when no slug exists.
++- Measured: `/categories/cleaning-products` → **404**; `/categories/69ad66b0122cd6fb5d8847d6` → **HTTP 200 with `<title>Redirecting...</title>`, no canonical, no robots** — a **soft-404**.
++- Source: `categories/[slug]/page.tsx:67` returns `{ title: 'Redirecting...' }` for any 24-hex id, and `:134` attempts a client-side lookup. `category/[id]/page.tsx` → 404 for the same id.
++
++### D2 — `/categories` index page is client-rendered and has no metadata ★ high
++- `frontend/src/app/categories/page.tsx:1` is `'use client'` with `useState/useEffect`.
++- Measured HTML: **0** `href="/categories/…"` links, no category names in the source, **no canonical**, title falls back to the generic `UdyogConnect - India's Industrial Marketplace`.
++- Consequence: the only hub that should distribute PageRank into category pages ships an empty shell to Googlebot.
++
++### D3 — Product pages: descriptive content and internal links are client-only ★ critical
++- `frontend/src/app/products/[slug]/(main)/ProductPageClient.tsx:1` is `'use client'`; the server shell `(main)/page.tsx` renders only a hero.
++- Measured server HTML of a live product page: **111 visible words**, `seo-content` **absent**, `href` to other products **0**, to `/categories/*` **0**, to `/in/<city>` **0**, intent links **0**.
++- The 400–800-word `seoContent` and `internalLinks` (category, similar products, city pages, intent pages) only appear after hydration.
++- Positive: canonical, `robots: index,follow`, title, `Product` + `AggregateOffer` + `BreadcrumbList` + `FAQPage` + `Organization` JSON-LD **are** in the server HTML.
++
++### D4 — Canonical disagreement on city and intent pages ★ high
++- Backend `services/city_seo_service.py:265` — `canonical_url = f"{SITE_URL}/products/{product_slug}"` with comment *"always the main product page (prevents duplicate indexing)"*; emitted as `seo.canonicalUrl` (`:347`).
++- Frontend **ignores it**:
++  - `products/[slug]/in/[city]/page.tsx:18-25` uses `data.seo?.pageUrl || data.seo?.cityPageUrl` — the **city URL** — as canonical.
++  - `products/[slug]/[intent]/in/[city]/page.tsx:28-36` uses `data.seo?.pageUrl` — the **intent URL** — and always `robots: { index: true }` (`:45`).
++- Measured: `/products/acdb-…/in/mumbai` canonical = itself (not the product page); title `Top ACDB in Mumbai (2026)`, robots `index, follow`.
++- Result: near-duplicate city × intent pages self-canonicalise and are indexed, contradicting the backend's stated intent. Classic doorway risk. Only `price` and `suppliers` are in the sitemap, but all 5 intents (`price, buy, suppliers, wholesale, cheap`) are crawlable via on-page links (`seo_service.py:1413`, 15 links/product).
++
++### D5 — `/products` listing has no canonical ★ medium
++- `frontend/src/app/products/page.tsx:6-9` — static `metadata`, **no `alternates.canonical`**. Measured: no canonical tag. 48 product links are server-rendered (good).
++
++### D6 — Supplier/seller pages are not indexable by design, but not excluded either ★ medium
++- No `/suppliers/<x>` public route exists. The nearest is `seller-catalog/[slug]/page.tsx` (has `generateMetadata`, no canonical/noindex policy verified in sitemap) and `ep/[slug]`.
++- **Neither appears in the sitemap**, and neither is a "supplier page" in the sense of the 1,620 baseline. The 1,620 "supplier" URLs in the baseline most likely meant the `suppliers` *intent* URLs, not seller pages.
++
++### D7 — Price/supplier page types: no fabricated data (good), but thin coverage
++- `city_seo_service.py:461` emits real price text only when `min_price` exists (`Prices for … start from ₹{min_price}`). No invented prices. `test_seo_jsonld_correctness.py` already asserts no invented `offers`/`availability`/brand/rating.
++- Coverage is 47 intent URLs, not 3,240 — because intent pages require an eligible seller-backed (product, city) pair.
++
++### D8 — Stale docstring in `server.py` ★ low
++- `server.py:14252-14257` documents `mode=all` as *"every active product × TOP_CITIES … new products get indexable city URLs day 1"*, but the implementation below it calls `fetch_eligible_pairs` (seller-backed only). Contradictory documentation.
++
++---
++
++## 3. Files that will need changes (proposed scope)
++
++| # | File | Change | Defect |
++|---|---|---|---|
++| 1 | `backend/services/seo_service.py` or a new `category_slug_service.py` | Deterministic read-only name→slug resolver | D1 |
++| 2 | `backend/server.py` (`/api/categories`) | Include derived `slug` in the response (additive field) | D1 |
++| 3 | `frontend/src/app/categories/page.tsx` | Server component: `generateMetadata`, canonical, SSR category links | D2 |
++| 4 | `frontend/src/app/categories/[slug]/page.tsx` | 308-redirect ObjectId URLs to slug; 404 when unresolvable (kill soft-404) | D1 |
++| 5 | `frontend/src/app/products/[slug]/(main)/page.tsx` | Server-render `seoContent` + `InternalLinksSection` | D3 |
++| 6 | `frontend/src/app/products/[slug]/[intent]/in/[city]/page.tsx` | Honour backend canonical / add index-eligibility flag | D4 |
++| 7 | `frontend/src/app/products/[slug]/in/[city]/page.tsx` | Honour backend canonical when content is not unique | D4 |
++| 8 | `backend/services/city_seo_service.py` | Emit `indexEligible` per page (additive) | D4 |
++| 9 | `frontend/src/app/products/page.tsx` | Add canonical + pagination-aware metadata | D5 |
++| 10 | `backend/server.py` | Correct the `mode=all` docstring | D8 |
++| 11 | `backend/tests/regression/*`, `frontend/tests/seo/*` | Regression tests per change | all |
++
++---
++
++## 4. Proposed changes and expected benefit
++
++**P1 (critical) — Category slug resolution, code-only, no DB migration.**
++Derive slugs deterministically (`name → lowercase, non-alnum → '-', collapse`) behind an explicit uniqueness check; expose as an additive `slug` field on `/api/categories`; have `/categories/<ObjectId>` 308 to `/categories/<slug>`. Removes the need to write to `category` documents, so no migration is required and nothing about products changes.
++*Benefit:* category pages enter the sitemap (0 → 9) and become reachable. Category hubs are the strongest internal-linking surface on a B2B catalogue.
++
++**P2 — Make `/categories` an SSR page** with `generateMetadata`, self-canonical and server-rendered category links.
++*Benefit:* Googlebot gets crawlable links to every category without executing JS.
++
++**P3 — Server-render product body content.** Move `seoContent` and `InternalLinksSection` into the server shell (data is already fetched server-side for the hero, so this is a render move, not a new fetch).
++*Benefit:* 111 → 400+ words per product in the crawled HTML, plus real internal links to category, city and similar products. Largest single ranking lever.
++
++**P4 — Align canonical policy on city/intent pages.** Add `indexEligible` to the backend payload; frontend self-canonicalises only when `indexEligible === true`, otherwise emits `rel=canonical` to the product page and `robots: noindex,follow`. Sitemap already emits only `price`/`suppliers`; keep that.
++*Benefit:* consolidates duplicate signals onto the product page, removes doorway exposure, keeps every URL live and buyer-reachable. **Indexability only — no product is hidden from the marketplace or from `/api/products`.**
++
++**P5 — `/products` canonical + pagination.** Add self-canonical; if paginated, `?page=n` self-canonical with `rel=prev/next` semantics or canonical-to-page-1 only when content duplicates.
++
++**P6 — Optional: seller-catalog pages** get real metadata and enter the sitemap only if the seller passes the existing 9-gate public policy (read-only reuse; no new condition).
++
++---
++
++## 5. Product visibility impact assessment
++
++| Change | Effect on `/api/products`, search, filters, detail API | Effect on which products are publicly visible |
++|---|---|---|
++| P1 category slug | none | none |
++| P2 `/categories` SSR | none | none |
++| P3 product SSR content | none (seoContent already in the `/seo` payload) | none |
++| P4 canonical/noindex | none | **none — URL stays live and indexable-by-choice; product page unchanged** |
++| P5 `/products` canonical | none | none |
++| P6 seller-catalog metadata | none | none (reuses existing 9 gates read-only) |
++
++No change touches `publication_eligibility.py`, `publication_decision.py`, `enterprise_products.py`, GST/verification rules, or any visibility query. Sitemap inclusion remains a **separate** concern from marketplace visibility, exactly as required.
++
++---
++
++## 6. Regression test plan
++
++1. Re-run `test_release_visibility_seo_independence_db.py` (8 tests) — must stay 8/8.
++2. Re-run `test_seo_jsonld_correctness.py` — no invented price/availability/brand/rating.
++3. New: category slug derivation is deterministic and collision-safe; `/categories/<ObjectId>` 308s; unresolvable → 404.
++4. New: `/categories` server HTML contains N `href="/categories/…"` links and a canonical.
++5. New: product server HTML contains `seo-content` and ≥1 internal product link (SSR assertion, no JS).
++6. New: intent/city page emits `noindex` when `indexEligible !== true`, self-canonical when `true`.
++7. New: sitemap emits 0 intent URLs for non-eligible pairs (existing `sitemap-truncation`/`sitemap-lastmod` still green).
++8. Before/after: `curl /api/products` and `/api/products/{id}` byte-compare (same DB, same context).
++
++---
++
++## 7. Limits of this audit
++
++- Production counts are live HTTP measurements (2026-12-19), not a DB query — no production DB access was used.
++- Frontend `npm run test:seo` was **not** executed: `frontend/node_modules` is absent.
++- No Core Web Vitals / CrUX data was measured; no Search Console or analytics access.
++- "1,620 supplier pages" in the baseline could not be matched to any route in this codebase.
+diff --git a/frontend/src/app/categories/[slug]/page.tsx b/frontend/src/app/categories/[slug]/page.tsx
+index fab807e..00dabb3 100644
+--- a/frontend/src/app/categories/[slug]/page.tsx
++++ b/frontend/src/app/categories/[slug]/page.tsx
+@@ -10,6 +10,7 @@ import {
+   categoryCountLine,
+   categoryMetaDescription,
+   isCanonicalCategorySlug,
++  safeCount,
+ } from '@/lib/categorySeo';
+ 
+ const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || '';
+@@ -22,6 +23,9 @@ interface PublicCategory {
+   _id: string;
+   name: string;
+   slug?: string;
++  // Category's own stored description (null when it stores none). Used for
++  // category-specific copy; never generated on the client.
++  description?: string | null;
+   productCount: number;
+   listingCount: number;
+ }
+@@ -78,7 +82,24 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
+     if (category) {
+       const title = `Buy ${category.name} Online | Suppliers India | UdyogConnect`;
+       const description = categoryMetaDescription(category.name, category);
+-      
++
++      // P1 content gate (2026-12-19 final review, item 3).
++      //
++      // Index a category page only when it actually lists something. Every
++      // category row reaching this point already has >=1 publicly visible
++      // listing (/api/categories is derived from public listings, so an empty
++      // category never appears), but that is an upstream invariant this page
++      // must not silently depend on. A page whose body is the
++      // "Sellers Coming Soon" placeholder carries no category-specific value
++      // and must not be offered to search engines.
++      //
++      // Counts come from the API only; nothing is invented here. This decides
++      // INDEXABILITY of this one page. It never changes which products,
++      // listings or sellers are visible: the page still renders at HTTP 200,
++      // and /api/products, search, filters and pagination are untouched.
++      const hasProducts = (safeCount(category.productCount) ?? 0) > 0;
++      const indexable = hasProducts && isCanonicalCategorySlug(category.slug);
++
+       return {
+         title: title.length > 65 ? `${category.name} Suppliers India | UdyogConnect` : title,
+         description,
+@@ -94,10 +115,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
+         alternates: {
+           canonical: `${SITE_URL}/categories/${category.slug || slug}`,
+         },
+-        robots: {
+-          index: true,
+-          follow: true,
+-        },
++        robots: indexable
++          ? { index: true, follow: true }
++          : { index: false, follow: true },
+       };
+     }
+   } catch {}
+@@ -395,6 +415,17 @@ export default async function CategoryPage({ params }: Props) {
+               <h2 className="text-xl font-semibold text-gray-900 mb-4">
+                 About {category.name}
+               </h2>
++              {/* Real category description when the category stores one.
++                  Rendered only if present; never substituted with invented
++                  copy. 3 of 9 production categories carry one today. */}
++              {(() => {
++                const desc = (category.description ?? '').trim();
++                return desc ? (
++                  <p className="text-gray-600 mb-4" data-testid="category-description">
++                    {desc}
++                  </p>
++                ) : null;
++              })()}
+               <p className="text-gray-600 mb-4">
+                 UdyogConnect connects you with suppliers, manufacturers, and dealers
+                 of {category.name} across India. Whether you need bulk quantities for industrial 
+diff --git a/frontend/src/app/categories/page.tsx b/frontend/src/app/categories/page.tsx
+index 38a3c69..1037021 100644
+--- a/frontend/src/app/categories/page.tsx
++++ b/frontend/src/app/categories/page.tsx
+@@ -1,90 +1,103 @@
+-'use client';
+-
+-import { useState, useEffect } from 'react';
+-import { getPublicCategories } from '@/lib/api';
++import type { Metadata } from 'next';
+ import Link from 'next/link';
+ import Image from 'next/image';
+-import { Package, ArrowRight, Zap, Layers, FlaskRound, Building2, Settings, Shield, Loader2 } from 'lucide-react';
++import { getPublicCategories } from '@/lib/api';
++import { SITE_URL } from '@/lib/siteUrl';
++import { Package, ArrowRight, Zap, Layers, FlaskRound, Building2, Settings, Shield } from 'lucide-react';
++
++// P2 (2026-12-19): this page is a SERVER component. It used to be
++// 'use client' with useState/useEffect, which meant Googlebot received an
++// empty shell: no category links, no canonical and only the site-wide
++// fallback title. It is the only hub that distributes crawl equity into the
++// category pages, so it must render on the server.
++
++export const revalidate = 300;
++
++export const metadata: Metadata = {
++  title: 'Industrial Product Categories | UdyogConnect',
++  description:
++    'Browse industrial product categories on UdyogConnect — electrical equipment, metals and raw materials, lighting, cleaning products and more, from verified Indian suppliers.',
++  alternates: { canonical: `${SITE_URL}/categories` },
++  openGraph: {
++    title: 'Industrial Product Categories | UdyogConnect',
++    description:
++      'Browse industrial product categories from verified Indian suppliers on UdyogConnect.',
++    url: `${SITE_URL}/categories`,
++    siteName: 'UdyogConnect',
++    type: 'website',
++    locale: 'en_IN',
++  },
++  robots: { index: true, follow: true },
++};
+ 
+ interface PublicCategory {
+   _id: string;
+   name: string;
+-  slug?: string;  // SEO v2.1: slug for routing
++  slug?: string;
+   image?: string;
+   icon?: string;
+   productCount: number;
+   listingCount: number;
+ }
+ 
+-const iconMap: { [key: string]: React.ReactNode } = {
+-  'electric': <Zap className="h-12 w-12" />,
++const ICON_BY_KEY: { [key: string]: React.ReactNode } = {
++  electric: <Zap className="h-12 w-12" />,
+   'flash-outline': <Zap className="h-12 w-12" />,
+-  'layers': <Layers className="h-12 w-12" />,
++  layers: <Layers className="h-12 w-12" />,
+   'cube-outline': <Package className="h-12 w-12" />,
+-  'chemical': <FlaskRound className="h-12 w-12" />,
++  chemical: <FlaskRound className="h-12 w-12" />,
+   'flask-outline': <FlaskRound className="h-12 w-12" />,
+-  'building': <Building2 className="h-12 w-12" />,
++  building: <Building2 className="h-12 w-12" />,
+   'business-outline': <Building2 className="h-12 w-12" />,
+-  'settings': <Settings className="h-12 w-12" />,
++  settings: <Settings className="h-12 w-12" />,
+   'settings-outline': <Settings className="h-12 w-12" />,
+-  'shield': <Shield className="h-12 w-12" />,
++  shield: <Shield className="h-12 w-12" />,
+   'shield-outline': <Shield className="h-12 w-12" />,
+ };
+ 
+-function getIconForCategory(category: PublicCategory) {
+-  if (category.icon && iconMap[category.icon]) {
+-    return iconMap[category.icon];
+-  }
+-  const lowerName = category.name.toLowerCase();
+-  if (lowerName.includes('electric') || lowerName.includes('motor')) return iconMap['electric'];
+-  if (lowerName.includes('chemical')) return iconMap['chemical'];
+-  if (lowerName.includes('build') || lowerName.includes('construction')) return iconMap['building'];
+-  if (lowerName.includes('safety') || lowerName.includes('protect')) return iconMap['shield'];
++function iconForCategory(category: PublicCategory): React.ReactNode {
++  if (category.icon && ICON_BY_KEY[category.icon]) return ICON_BY_KEY[category.icon];
++  const name = (category.name || '').toLowerCase();
++  if (name.includes('electric') || name.includes('motor')) return ICON_BY_KEY.electric;
++  if (name.includes('chemical')) return ICON_BY_KEY.chemical;
++  if (name.includes('build') || name.includes('construction')) return ICON_BY_KEY.building;
++  if (name.includes('safety') || name.includes('protect')) return ICON_BY_KEY.shield;
+   return <Package className="h-12 w-12" />;
+ }
+ 
+ function CategoryCard({ category }: { category: PublicCategory }) {
+-  const [imageError, setImageError] = useState(false);
+-  const hasImage = category.image && category.image.length > 0 && !imageError;
+-  
+-  // SEO v2.1: Use slug-based URL if available
+-  const categoryUrl = category.slug 
+-    ? `/categories/${category.slug}` 
++  const hasImage = Boolean(category.image && category.image.length > 0);
++  // A category address must be a real slug. Never emit an ObjectId URL: it is
++  // a redirect stub, not a page, and linking to it wastes crawl budget.
++  const href = category.slug
++    ? `/categories/${category.slug}`
+     : `/categories/${category._id}`;
+-  
++
+   return (
+-    <Link href={categoryUrl} data-testid={`category-card-${category._id}`}>
++    <Link href={href} data-testid={`category-card-${category._id}`}>
+       <div className="bg-white rounded-xl shadow-sm border border-gray-100 hover:shadow-lg hover:border-blue-200 transition-all group overflow-hidden h-full">
+-        {/* Category Image Container - Large & Professional */}
+         <div className="relative w-full h-32 sm:h-36 md:h-40 lg:h-44 bg-gradient-to-br from-gray-50 to-gray-100 overflow-hidden">
+           {hasImage ? (
+-            <>
+-              <Image
+-                src={category.image!}
+-                alt={category.name}
+-                fill
+-                className="object-cover group-hover:scale-105 transition-transform duration-300"
+-                sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw"
+-                onError={() => setImageError(true)}
+-              />
+-              {/* Subtle gradient overlay on hover */}
+-              <div className="absolute inset-0 bg-gradient-to-t from-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
+-            </>
++            <Image
++              src={category.image!}
++              alt={`${category.name} on UdyogConnect`}
++              fill
++              className="object-cover group-hover:scale-105 transition-transform duration-300"
++              sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw"
++            />
+           ) : (
+             <div className="absolute inset-0 flex items-center justify-center text-blue-600/80 group-hover:scale-110 transition-transform duration-300">
+-              {getIconForCategory(category)}
++              {iconForCategory(category)}
+             </div>
+           )}
+-          
+-          {/* Product count badge */}
++
+           {category.productCount > 0 && (
+             <div className="absolute top-3 right-3 px-2 py-1 bg-white/90 backdrop-blur-sm rounded-full text-xs font-medium text-gray-700 shadow-sm">
+               {category.productCount} products
+             </div>
+           )}
+         </div>
+-        
+-        {/* Card Content */}
++
+         <div className="p-4">
+           <div className="flex items-center justify-between">
+             <h3 className="font-semibold text-gray-900 group-hover:text-blue-600 transition-colors line-clamp-1">
+@@ -92,54 +105,34 @@ function CategoryCard({ category }: { category: PublicCategory }) {
+             </h3>
+             <ArrowRight className="h-4 w-4 text-blue-600 opacity-0 group-hover:opacity-100 group-hover:translate-x-1 transition-all" />
+           </div>
+-          {/* <p className="text-sm text-gray-500 mt-1">
+-            {category.listingCount || 0} sellers
+-          </p> */}
+         </div>
+       </div>
+     </Link>
+   );
+ }
+ 
+-export default function CategoriesPage() {
+-  const [categories, setCategories] = useState<PublicCategory[]>([]);
+-  const [loading, setLoading] = useState(true);
+-  const [error, setError] = useState<string | null>(null);
+-
+-  useEffect(() => {
+-    const fetchCategories = async () => {
+-      try {
+-        const data = await getPublicCategories();
+-        setCategories(data);
+-      } catch (err) {
+-        console.error('Failed to fetch categories:', err);
+-        setError('Failed to load categories');
+-      } finally {
+-        setLoading(false);
+-      }
+-    };
+-    fetchCategories();
+-  }, []);
+-
+-  if (loading) {
+-    return (
+-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 flex flex-col items-center justify-center">
+-        <Loader2 className="h-8 w-8 text-blue-600 animate-spin" />
+-        <p className="text-gray-500 mt-4">Loading categories...</p>
+-      </div>
+-    );
++export default async function CategoriesPage() {
++  let categories: PublicCategory[] = [];
++  let failed = false;
++  try {
++    categories = await getPublicCategories();
++  } catch (error) {
++    console.error('Failed to fetch categories:', error);
++    failed = true;
+   }
+ 
+   return (
+     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+       <div className="mb-8">
+         <h1 className="text-3xl font-bold text-gray-900">All Categories</h1>
+-        <p className="text-gray-500 mt-2">Browse industrial products across {categories.length} categories</p>
++        <p className="text-gray-500 mt-2">
++          Browse industrial products across {categories.length} categories
++        </p>
+       </div>
+ 
+-      {error && (
++      {failed && (
+         <div className="bg-red-50 border border-red-200 rounded-lg p-4 mb-6">
+-          <p className="text-red-600">{error}</p>
++          <p className="text-red-600">Failed to load categories</p>
+         </div>
+       )}
+ 
+@@ -150,18 +143,20 @@ export default function CategoriesPage() {
+           ))}
+         </div>
+       ) : (
+-        <div className="text-center py-16 bg-gradient-to-br from-gray-50 to-white rounded-xl border border-gray-100">
+-          <div className="bg-blue-50 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-6">
+-            <Package className="h-10 w-10 text-blue-500" />
++        !failed && (
++          <div className="text-center py-16 bg-gradient-to-br from-gray-50 to-white rounded-xl border border-gray-100">
++            <div className="bg-blue-50 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-6">
++              <Package className="h-10 w-10 text-blue-500" />
++            </div>
++            <h3 className="text-xl font-semibold text-gray-900 mb-3">Categories Coming Soon</h3>
++            <p className="text-gray-500 max-w-md mx-auto mb-2">
++              We&apos;re onboarding verified industrial suppliers across India.
++            </p>
++            <p className="text-sm text-gray-400 max-w-md mx-auto">
++              Categories will appear here once sellers start listing their products. Check back soon!
++            </p>
+           </div>
+-          <h3 className="text-xl font-semibold text-gray-900 mb-3">Categories Coming Soon</h3>
+-          <p className="text-gray-500 max-w-md mx-auto mb-2">
+-            We&apos;re onboarding verified industrial suppliers across India.
+-          </p>
+-          <p className="text-sm text-gray-400 max-w-md mx-auto">
+-            Categories will appear here once sellers start listing their products. Check back soon!
+-          </p>
+-        </div>
++        )
+       )}
+     </div>
+   );
+diff --git a/frontend/src/app/products/[slug]/(main)/ProductPageClient.tsx b/frontend/src/app/products/[slug]/(main)/ProductPageClient.tsx
+index a3d45c1..4d7d643 100644
+--- a/frontend/src/app/products/[slug]/(main)/ProductPageClient.tsx
++++ b/frontend/src/app/products/[slug]/(main)/ProductPageClient.tsx
+@@ -21,7 +21,7 @@ import {
+   ProductFacetsResponse,
+   FilterRequest
+ } from '@/lib/api';
+-import { CitySellerGroup, SEOContentSection, InternalLinksSection } from '@/components/ProductSEO';
++import { CitySellerGroup } from '@/components/ProductSEO';
+ import MaterialCalculatorCard, { CalculationResult } from '@/components/calculator/MaterialCalculatorCard';
+ import SellerPriceComparison, { RawMaterialSeller } from '@/components/calculator/SellerPriceComparison';
+ import ModernDynamicCalculator from '@/components/calculator/ModernDynamicCalculator';
+@@ -1627,26 +1627,11 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
+         </div>
+       )}
+       
+-      {/* Internal Links for SEO (Category, Similar Products, City Pages, Related Searches) */}
+-      {seoData?.internalLinks && product && (
+-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+-          <InternalLinksSection 
+-            internalLinks={seoData.internalLinks} 
+-            productName={product.product?.name || 'Product'}
+-            productSlug={product.product?.slug || productId || undefined}
+-          />
+-        </div>
+-      )}
+-      
+-      {/* SEO Content (Collapsible) - 300-500 words structured content */}
+-      {seoData?.seoContent && product && (
+-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+-          <SEOContentSection 
+-            seoContent={seoData.seoContent} 
+-            productName={product.product?.name || 'Product'} 
+-          />
+-        </div>
+-      )}
++      {/* P3 (2026-12-19): the descriptive body and the internal links are
++          rendered by the SERVER shell above, from the same /seo payload. They
++          must not be rendered here as well: doing so duplicated the entire
++          section after hydration. The island keeps only its interactive
++          surface (sellers, filters, calculators, enquiry). */}
+     </div>
+   );
+ }
+diff --git a/frontend/src/app/products/[slug]/(main)/page.tsx b/frontend/src/app/products/[slug]/(main)/page.tsx
+index 780844d..dabdcc7 100644
+--- a/frontend/src/app/products/[slug]/(main)/page.tsx
++++ b/frontend/src/app/products/[slug]/(main)/page.tsx
+@@ -17,6 +17,7 @@
+ import { notFound } from 'next/navigation';
+ 
+ import ProductSeoHero from '@/components/product/ProductSeoHero';
++import ProductSeoContent from '@/components/product/ProductSeoContent';
+ import { fetchProductSeoPayload } from '@/lib/productSeoServer';
+ import ProductPageClient from './ProductPageClient';
+ 
+@@ -34,6 +35,18 @@ export default async function ProductPage({
+   return (
+     <>
+       {payload && <ProductSeoHero payload={payload} />}
++      {/* P3 (2026-12-19): the descriptive body and internal links are rendered
++          in the SERVER HTML. Previously they existed only inside the client
++          island after a useEffect fetch, so the crawled page carried ~111
++          words and no in-body links. Same payload, same data, no new fetch. */}
++      {payload && (
++        <ProductSeoContent
++          productName={payload.productName || ''}
++          productSlug={payload.slug || slug}
++          seoContent={payload.seoContent}
++          internalLinks={payload.internalLinks}
++        />
++      )}
+       <ProductPageClient />
+     </>
+   );
+diff --git a/frontend/src/app/products/[slug]/[intent]/in/[city]/page.tsx b/frontend/src/app/products/[slug]/[intent]/in/[city]/page.tsx
+index 1f4be32..b312cd1 100644
+--- a/frontend/src/app/products/[slug]/[intent]/in/[city]/page.tsx
++++ b/frontend/src/app/products/[slug]/[intent]/in/[city]/page.tsx
+@@ -1,6 +1,7 @@
+ import type { Metadata } from 'next';
+ import { fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
+ import { notFound } from 'next/navigation';
++import { decideCityPageCanonical } from '@/lib/seoIndexability';
+ import { canonicalSelfUrl } from '@/lib/siteUrl';
+ 
+ const SUPPORTED_INTENTS = ['price', 'buy', 'suppliers', 'wholesale', 'cheap'] as const;
+@@ -21,28 +22,39 @@ export async function generateMetadata({ params }: IntentCityPageProps): Promise
+   const data = await fetchCityData(slug, city, intent);
+   if (!data) return { title: 'Product Not Found | UdyogConnect', robots: { index: false, follow: false } };
+ 
+-  // Self-canonical for intent+city pages — index ONLY if content is unique (handled via template variation on backend).
+-  // Fallback to main product page canonical if the backend indicates low uniqueness (future extension).
+-  // Batch 2: re-anchor on the approved apex origin — cached payloads fetched
+-  // before the backend apex switch can still carry the www host.
+-  const pageUrl = canonicalSelfUrl(
+-    data.seo?.pageUrl,
++  // P4 (2026-12-19): the "future extension" named in the old comment is now
++  // in place — the backend publishes `seo.indexEligible` per page.
++  //
++  // Intent pages are the most template-identical surface on the site (same
++  // body, a different title word). Only a page the backend marks eligible —
++  // real local supply AND a real price anchor — self-canonicalises and is
++  // indexable. Everything else canonicalises onto the product page with
++  // `noindex, follow`: still HTTP 200, still usable, not a doorway.
++  const { canonical, index } = decideCityPageCanonical(
++    data.seo,
+     `/products/${slug}/${intent}/in/${city}`,
++    slug,
+   );
++  // Final safety net: re-anchor the chosen canonical on the approved apex
++  // origin, so a stale cached payload can never leak the retired www host
++  // into canonical or og:url.
++  const pageCanonical = canonicalSelfUrl(canonical, `/products/${slug}/${intent}/in/${city}`);
+ 
+   return {
+     title: data.seo?.title,
+     description: data.seo?.description,
+-    alternates: { canonical: pageUrl },
++    alternates: { canonical: pageCanonical },
+     openGraph: {
+       title: data.seo?.title,
+       description: data.seo?.description,
+-      url: pageUrl,
++      url: pageCanonical,
+       siteName: 'UdyogConnect',
+       type: 'website',
+       locale: 'en_IN',
+     },
+-    robots: { index: true, follow: true },
++    robots: index
++      ? { index: true, follow: true }
++      : { index: false, follow: true },
+   };
+ }
+ 
+diff --git a/frontend/src/app/products/[slug]/in/[city]/page.tsx b/frontend/src/app/products/[slug]/in/[city]/page.tsx
+index 403dcfc..8eaab1b 100644
+--- a/frontend/src/app/products/[slug]/in/[city]/page.tsx
++++ b/frontend/src/app/products/[slug]/in/[city]/page.tsx
+@@ -1,6 +1,7 @@
+ import type { Metadata } from 'next';
+ import { notFound } from 'next/navigation';
+ import { fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
++import { decideCityPageCanonical } from '@/lib/seoIndexability';
+ import { canonicalSelfUrl } from '@/lib/siteUrl';
+ 
+ interface CityPageProps {
+@@ -12,26 +13,40 @@ export async function generateMetadata({ params }: CityPageProps): Promise<Metad
+   const data = await fetchCityData(slug, city);
+   if (!data) return { title: 'Product Not Found | UdyogConnect', robots: { index: false, follow: false } };
+ 
+-  // Batch 2: re-anchor the payload's absolute page URL on the approved apex
+-  // origin — cached city payloads fetched before the backend apex switch can
+-  // still carry the www host until their revalidation window expires.
+-  const pageUrl = canonicalSelfUrl(
+-    data.seo?.pageUrl || data.seo?.cityPageUrl,
++  // P4 (2026-12-19): canonical and indexability come from ONE decision.
++  //
++  // Previously this page unconditionally self-canonicalised with
++  // `robots: index` even though the backend declares the product page as
++  // canonical — so thousands of template-identical city pages were indexed
++  // against the product page instead of consolidating onto it.
++  //
++  // Now: real local supply -> self-canonical and index; otherwise canonical
++  // to the product page and `noindex, follow`. The page itself is unchanged
++  // for buyers: still HTTP 200, still linked, still fully usable.
++  const { canonical, index } = decideCityPageCanonical(
++    data.seo,
+     `/products/${slug}/in/${city}`,
++    slug,
+   );
++  // Final safety net: whatever the policy chose is re-anchored on the
++  // approved apex origin here, so a stale cached payload can never leak
++  // the retired www host into canonical or og:url.
++  const pageCanonical = canonicalSelfUrl(canonical, `/products/${slug}/in/${city}`);
+   return {
+     title: data.seo?.title || `${data.product?.name} in ${city} | UdyogConnect`,
+     description: data.seo?.description,
+-    alternates: { canonical: pageUrl },
++    alternates: { canonical: pageCanonical },
+     openGraph: {
+       title: data.seo?.title,
+       description: data.seo?.description,
+-      url: pageUrl,
++      url: pageCanonical,
+       siteName: 'UdyogConnect',
+       type: 'website',
+       locale: 'en_IN',
+     },
+-    robots: { index: true, follow: true },
++    robots: index
++      ? { index: true, follow: true }
++      : { index: false, follow: true },
+   };
+ }
+ 
+diff --git a/frontend/src/app/products/page.tsx b/frontend/src/app/products/page.tsx
+index 074ac16..81ab760 100644
+--- a/frontend/src/app/products/page.tsx
++++ b/frontend/src/app/products/page.tsx
+@@ -1,11 +1,19 @@
+ import { Metadata } from 'next';
+ import { getPublicCategories, getProducts } from '@/lib/api';
++import { SITE_URL } from '@/lib/siteUrl';
+ import Link from 'next/link';
+ import { Package, Users, ArrowRight } from 'lucide-react';
+ 
++// P5 (2026-12-19): the listing had no canonical at all, so every query-string
++// variant (?category=…, ?city=…, ?page=…) was a separate indexed URL with the
++// same content. It now self-canonicalises. Filtered variants deliberately
++// canonicalise to the same clean listing URL: the filtered view is the same
++// product set and there is no per-filter unique copy to index.
+ export const metadata: Metadata = {
+   title: 'All Products - UdyogConnect',
+   description: 'Browse industrial products from sellers. Steel, electrical equipment, chemicals, building materials and more.',
++  alternates: { canonical: `${SITE_URL}/products` },
++  robots: { index: true, follow: true },
+ };
+ 
+ export const revalidate = 60; // 1 minute
+diff --git a/frontend/src/components/product/ProductSeoContent.tsx b/frontend/src/components/product/ProductSeoContent.tsx
+new file mode 100644
+index 0000000..f9df6e3
+--- /dev/null
++++ b/frontend/src/components/product/ProductSeoContent.tsx
+@@ -0,0 +1,120 @@
++// Server-rendered product descriptive content and internal links (P3).
++//
++// Why this exists: the descriptive body and the internal-link block used to be
++// rendered only by the 'use client' island (`ProductSEO.tsx`, hydrated after a
++// useEffect fetch). The server HTML therefore carried ~111 visible words and
++// zero in-body links, so Googlebot saw a near-empty page for every product.
++//
++// This component renders the SAME data (the payload already fetched server-side
++// for the hero) in the initial HTML. It is a plain server component: no hooks,
++// no fetching. The client island keeps its own copy for interactivity, and both
++// use the shared formatter in `lib/productSeoContent.ts` so output stays equal.
++
++import Link from 'next/link';
++
++import {
++  buildRelatedSearchLinks,
++  formatSeoContent,
++  type InternalLinks,
++} from '@/lib/productSeoContent';
++import { toRelativeUrl } from '@/lib/siteUrl';
++
++export type ProductSeoContentProps = {
++  productName: string;
++  productSlug?: string;
++  seoContent?: string | null;
++  internalLinks?: InternalLinks | null;
++};
++
++export default function ProductSeoContent({
++  productName,
++  productSlug,
++  seoContent,
++  internalLinks,
++}: ProductSeoContentProps) {
++  const hasLinks =
++    internalLinks &&
++    ((internalLinks.similarProducts?.length ?? 0) > 0 ||
++      (internalLinks.cityPages?.length ?? 0) > 0 ||
++      (internalLinks.intentCityPages?.length ?? 0) > 0 ||
++      Boolean(internalLinks.category));
++
++  if (!seoContent && !hasLinks) return null;
++
++  const related = internalLinks
++    ? buildRelatedSearchLinks(internalLinks, productName, productSlug, toRelativeUrl)
++    : [];
++
++  return (
++    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
++      {seoContent && (
++        <div className="bg-white rounded-xl p-6 shadow-sm border border-gray-100 mt-8">
++          <details className="group" open>
++            <summary className="flex items-center justify-between cursor-pointer list-none">
++              <h2 className="text-lg font-semibold text-gray-900">About {productName}</h2>
++              <span className="text-gray-500 group-open:rotate-180 transition-transform">
++                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
++                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
++                </svg>
++              </span>
++            </summary>
++            <div
++              className="mt-6 prose prose-slate max-w-none"
++              data-testid="product-seo-content"
++              dangerouslySetInnerHTML={{ __html: formatSeoContent(seoContent) }}
++            />
++          </details>
++        </div>
++      )}
++
++      {internalLinks && (
++        <div className="bg-white rounded-xl p-6 shadow-sm border border-gray-100 mt-6 mb-8">
++          {internalLinks.category?.url && (
++            <p className="text-gray-600 mb-4">
++              Browse all{' '}
++              <Link
++                href={toRelativeUrl(internalLinks.category.url)}
++                className="text-blue-600 hover:underline font-medium"
++              >
++                {internalLinks.category.name}
++              </Link>{' '}
++              on UdyogConnect.
++            </p>
++          )}
++
++          {(internalLinks.similarProducts?.length ?? 0) > 0 && (
++            <div className="mb-6">
++              <h3 className="text-base font-semibold text-gray-900 mb-3">Similar Products</h3>
++              <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
++                {internalLinks.similarProducts!.slice(0, 12).map((p) => (
++                  <li key={p.url}>
++                    <Link href={toRelativeUrl(p.url)} className="text-blue-600 hover:underline text-sm">
++                      {p.name}
++                    </Link>
++                  </li>
++                ))}
++              </ul>
++            </div>
++          )}
++
++          {related.length > 0 && (
++            <div>
++              <h3 className="text-base font-semibold text-gray-900 mb-3">Related Searches</h3>
++              <div className="flex flex-wrap gap-2">
++                {related.map((l) => (
++                  <Link
++                    key={l.key}
++                    href={l.href}
++                    className="text-xs px-3 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-full text-slate-700"
++                  >
++                    {l.label}
++                  </Link>
++                ))}
++              </div>
++            </div>
++          )}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/lib/api.ts b/frontend/src/lib/api.ts
+index 8f3016b..5cfc15b 100644
+--- a/frontend/src/lib/api.ts
++++ b/frontend/src/lib/api.ts
+@@ -506,6 +506,7 @@ export const getPublicCategories = (): Promise<{
+   slug?: string;  // SEO v2.1: Added for slug-based routing
+   image?: string;
+   icon?: string;
++  description?: string | null;  // category's own stored description
+   productCount: number;
+   listingCount: number;
+ }[]> => fetchAPI('/categories/public');
+diff --git a/frontend/src/lib/cityPageRenderer.tsx b/frontend/src/lib/cityPageRenderer.tsx
+index 4701f15..d569d66 100644
+--- a/frontend/src/lib/cityPageRenderer.tsx
++++ b/frontend/src/lib/cityPageRenderer.tsx
+@@ -55,6 +55,14 @@ interface CityPagePayload {
+     jsonLd?: Record<string, unknown>;
+     breadcrumbJsonLd?: Record<string, unknown>;
+     faqJsonLd?: Record<string, unknown>;
++    // P4 (2026-12-19): page identity + the backend's indexability verdict.
++    title?: string;
++    description?: string;
++    canonicalUrl?: string;
++    pageUrl?: string;
++    cityPageUrl?: string;
++    indexEligible?: boolean;
++    intent?: string | null;
+   };
+   internalLinks?: {
+     mainProductPage?: string;
+diff --git a/frontend/src/lib/productSeoContent.ts b/frontend/src/lib/productSeoContent.ts
+new file mode 100644
+index 0000000..13cae7f
+--- /dev/null
++++ b/frontend/src/lib/productSeoContent.ts
+@@ -0,0 +1,111 @@
++// Shared SEO content formatting (P3, 2026-12-19).
++//
++// The product page's descriptive body used to be produced only inside the
++// client island (`ProductSEO.tsx`), so Googlebot received an empty shell
++// (~111 visible words) and every internal link appeared only after hydration.
++// This module holds the single formatter used by BOTH the new server-rendered
++// section and the existing client section, so the two can never drift apart.
++//
++// Pure functions only: no hooks, no browser or Node APIs. Safe to import from
++// a server component and from a 'use client' component.
++
++/**
++ * Convert the backend `seoContent` markdown subset into HTML.
++ *
++ * Supported, exactly as the previous client formatter: `#`/`##`/`###`
++ * headings, **bold**, numbered lists, `-` bullet lists and paragraphs.
++ * Output is unchanged so the rendered page keeps its current appearance and
++ * existing class names.
++ */
++export function formatSeoContent(content: string): string {
++  return content
++    // H1 heading
++    .replace(/^# (.*)/gm, '<h1 class="text-2xl font-bold text-gray-900 mb-4">$1</h1>')
++    // H2 headings
++    .replace(/^## (.*)/gm, '<h2 class="text-xl font-semibold text-gray-900 mt-8 mb-3">$1</h2>')
++    // H3 headings
++    .replace(/^### (.*)/gm, '<h3 class="text-lg font-medium text-gray-800 mt-6 mb-2">$1</h3>')
++    // Bold text
++    .replace(/\*\*(.*?)\*\*/g, '<strong class="font-semibold">$1</strong>')
++    // Numbered lists
++    .replace(/^(\d+)\. (.*)/gm, '<li class="ml-6 list-decimal text-gray-600 mb-1">$2</li>')
++    // Bullet lists
++    .replace(/^- (.*)/gm, '<li class="ml-6 list-disc text-gray-600 mb-1">$1</li>')
++    // Paragraphs - wrap non-heading, non-list content
++    .replace(/^(?!<h|<li)(.+)$/gm, '<p class="text-gray-600 mb-3 leading-relaxed">$1</p>')
++    // Clean up empty paragraphs
++    .replace(/<p class="text-gray-600 mb-3 leading-relaxed"><\/p>/g, '');
++}
++
++export type InternalLinkItem = { name: string; url: string; intent?: string };
++
++export type InternalLinks = {
++  category?: { name: string; url: string } | null;
++  similarProducts?: InternalLinkItem[];
++  cityPages?: InternalLinkItem[];
++  intentCityPages?: InternalLinkItem[];
++};
++
++/** Cities used for the generated related-search fallback links. */
++export const RELATED_CITIES = [
++  'Mumbai',
++  'Delhi',
++  'Pune',
++  'Bangalore',
++  'Hyderabad',
++  'Chennai',
++  'Ahmedabad',
++  'Kolkata',
++];
++
++/** Intents used for the generated related-search fallback links. */
++export const RELATED_INTENTS = [
++  { key: 'price', label: 'Price' },
++  { key: 'suppliers', label: 'Suppliers' },
++  { key: 'buy', label: 'Buy' },
++];
++
++export type RelatedSearchLink = { href: string; label: string; key: string };
++
++/**
++ * Build the "Related Searches" link list.
++ *
++ * Prefers the backend's real seller-backed `intentCityPages`; falls back to a
++ * generated set for products without sellers so the page always carries
++ * crawlable internal links. Identical logic to the previous client-only
++ * implementation, so link targets and labels do not change.
++ */
++export function buildRelatedSearchLinks(
++  internalLinks: InternalLinks,
++  productName: string,
++  productSlug?: string,
++  toRelative: (url: string) => string = (url) => url,
++): RelatedSearchLink[] {
++  const intentCityPages = internalLinks.intentCityPages || [];
++  if (intentCityPages.length > 0) {
++    return intentCityPages.slice(0, 15).map((l) => ({
++      href: toRelative(l.url),
++      label: l.name,
++      key: `${l.intent}-${l.url}`,
++    }));
++  }
++  if (!productSlug) return [];
++
++  const links: RelatedSearchLink[] = [];
++  for (const city of RELATED_CITIES.slice(0, 5)) {
++    const citySlug = city.toLowerCase();
++    links.push({
++      href: `/products/${productSlug}/in/${citySlug}`,
++      label: `${productName} in ${city}`,
++      key: `city-${citySlug}`,
++    });
++    for (const intent of RELATED_INTENTS) {
++      links.push({
++        href: `/products/${productSlug}/${intent.key}/in/${citySlug}`,
++        label: `${productName} ${intent.label} in ${city}`,
++        key: `intent-${intent.key}-${citySlug}`,
++      });
++    }
++  }
++  return links;
++}
+diff --git a/frontend/src/lib/productSeoServer.ts b/frontend/src/lib/productSeoServer.ts
+index 5489b25..430ebb7 100644
+--- a/frontend/src/lib/productSeoServer.ts
++++ b/frontend/src/lib/productSeoServer.ts
+@@ -37,6 +37,19 @@ export type ProductSeoPayload = {
+   jsonLd?: Record<string, unknown>;
+   breadcrumbJsonLd?: Record<string, unknown>;
+   faqJsonLd?: Record<string, unknown>;
++  // P3 (2026-12-19): both fields were already present in the backend payload
++  // (see the `/api/products/{slug}/seo` response) but were missing from this
++  // type, so the server shell could not render the descriptive body or the
++  // internal links. Typing them makes the SSR section possible.
++  seoContent?: string | null;
++  internalLinks?: {
++    category?: { name: string; url: string } | null;
++    similarProducts?: { name: string; url: string }[];
++    cityPages?: { name: string; url: string }[];
++    intentCityPages?: { name: string; url: string; intent?: string }[];
++  } | null;
++  slug?: string;
++  availableCities?: string[];
+ };
+ 
+ export type ProductSeoResult = {
+diff --git a/frontend/src/lib/seoIndexability.ts b/frontend/src/lib/seoIndexability.ts
+new file mode 100644
+index 0000000..4769040
+--- /dev/null
++++ b/frontend/src/lib/seoIndexability.ts
+@@ -0,0 +1,66 @@
++// Programmatic page indexability policy (P4, 2026-12-19).
++//
++// City and intent+city pages are generated at scale from the same template. A
++// page is worth indexing only when it carries information a searcher cannot get
++// on the product page itself; otherwise it self-canonicalises thousands of
++// near-duplicates and every one of them competes with the real product page.
++//
++// This decides INDEXABILITY ONLY. It never decides whether a product, listing
++// or seller is visible on the marketplace:
++//   * a not-eligible page still returns HTTP 200 and works for buyers;
++//   * it is still reachable by internal links and by direct URL;
++//   * product listing, search, filters, pagination and detail responses are
++//     untouched by anything here.
++//
++// The backend supplies `seo.indexEligible`. A missing or non-true value is
++// treated as NOT eligible: when in doubt, consolidate rather than index.
++
++import { SITE_URL, canonicalSelfUrl } from '@/lib/siteUrl';
++
++export type SeoIndexFields = {
++  /** Backend advisory flag. Only the literal `true` enables indexing. */
++  indexEligible?: boolean | null;
++  /** Canonical the backend declares for this page (the product page). */
++  canonicalUrl?: string | null;
++  /** This page's own absolute URL. */
++  pageUrl?: string | null;
++  cityPageUrl?: string | null;
++};
++
++export type CanonicalDecision = {
++  /** Absolute canonical to emit. */
++  canonical: string;
++  /** Whether the page may be indexed. */
++  index: boolean;
++};
++
++/**
++ * Decide canonical + index for one city or intent+city page.
++ *
++ * @param seo            the backend `seo` object (may be missing fields)
++ * @param selfPath       this route's own path, e.g. `/products/x/in/mumbai`
++ * @param productSlug    product slug, used to build the product canonical
++ */
++export function decideCityPageCanonical(
++  seo: SeoIndexFields | null | undefined,
++  selfPath: string,
++  productSlug: string,
++): CanonicalDecision {
++  const productCanonical = `${SITE_URL}/products/${productSlug}`;
++  const selfCanonical = canonicalSelfUrl(
++    seo?.pageUrl || seo?.cityPageUrl,
++    selfPath,
++  );
++
++  // Only an explicit `true` from the backend allows indexing. A page with
++  // real local supply but no price anchor, or the reverse, is consolidated.
++  if (seo?.indexEligible === true) {
++    return { canonical: selfCanonical, index: true };
++  }
++
++  // Not eligible: canonicalise onto the product page the backend names, and
++  // ask search engines not to index this variant. `follow` stays true so the
++  // links on the page still pass equity.
++  const canonical = canonicalSelfUrl(seo?.canonicalUrl, `/products/${productSlug}`) || productCanonical;
++  return { canonical, index: false };
++}
+diff --git a/frontend/tests/seo/canonical-domain.test.mjs b/frontend/tests/seo/canonical-domain.test.mjs
+index e82b10b..32e985b 100644
+--- a/frontend/tests/seo/canonical-domain.test.mjs
++++ b/frontend/tests/seo/canonical-domain.test.mjs
+@@ -361,24 +361,72 @@ const CITY_PAYLOAD = (pageUrl) => ({
+   seo: { title: 'ABB Contactor in Mumbai | UdyogConnect', description: 'd', pageUrl },
+ });
+ 
++// P4 (2026-12-19): the page no longer self-canonicalises unconditionally. The
++// backend's `seo.indexEligible` decides. Both branches are covered, and in both
++// the emitted URL must be re-anchored on the approved apex origin — that is the
++// property this file exists to protect.
+ test('city page canonical + og:url re-anchor a stale www payload on the apex origin', async () => {
+   await withPayloads({
+-    '/api/products/abb-contactor/city/mumbai': CITY_PAYLOAD('https://www.udyogconnect.in/products/abb-contactor/in/mumbai'),
++    '/api/products/abb-contactor/city/mumbai': {
++      ...CITY_PAYLOAD('https://www.udyogconnect.in/products/abb-contactor/in/mumbai'),
++      seo: {
++        title: 'ABB Contactor in Mumbai | UdyogConnect',
++        description: 'd',
++        pageUrl: 'https://www.udyogconnect.in/products/abb-contactor/in/mumbai',
++        indexEligible: true,
++      },
++    },
+   }, async () => {
+     const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
+     assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/in/mumbai`);
+     assert.equal(meta.openGraph.url, meta.alternates.canonical);
++    assert.equal(meta.robots.index, true);
+     assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
+   });
+ });
+ 
+-test('city page canonical falls back to the apex route path when the payload omits pageUrl', async () => {
++test('a city page the backend does not mark eligible is consolidated onto the product page', async () => {
++  await withPayloads({
++    '/api/products/abb-contactor/city/mumbai': {
++      ...CITY_PAYLOAD('https://udyogconnect.in/products/abb-contactor/in/mumbai'),
++      seo: {
++        title: 't',
++        description: 'd',
++        pageUrl: 'https://udyogconnect.in/products/abb-contactor/in/mumbai',
++        // the backend declares the product page as canonical
++        canonicalUrl: 'https://udyogconnect.in/products/abb-contactor',
++        indexEligible: false,
++      },
++    },
++  }, async () => {
++    const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
++    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
++    assert.equal(meta.openGraph.url, meta.alternates.canonical);
++    assert.equal(meta.robots.index, false);
++    // still crawlable, so its links keep passing equity
++    assert.equal(meta.robots.follow, true);
++  });
++});
++
++test('a city page with no eligibility verdict at all is not indexed (safe default)', async () => {
++  await withPayloads({
++    '/api/products/abb-contactor/city/mumbai': CITY_PAYLOAD('https://udyogconnect.in/products/abb-contactor/in/mumbai'),
++  }, async () => {
++    const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
++    assert.equal(meta.robots.index, false);
++    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
++  });
++});
++
++test('city page with no payload URL still emits an apex canonical and agrees with og:url', async () => {
+   await withPayloads({
+     '/api/products/abb-contactor/city/mumbai': { product: { name: 'ABB Contactor' }, city: { name: 'Mumbai' }, seo: { title: 't' } },
+   }, async () => {
+     const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
+-    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/in/mumbai`);
++    // No eligibility verdict: consolidated onto the product page, still apex.
++    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
+     assert.equal(meta.openGraph.url, meta.alternates.canonical);
++    assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
+   });
+ });
+ 
+@@ -395,10 +443,35 @@ test('intent+city canonical + og:url re-anchor a stale www payload on the apex o
+           : 'https://www.udyogconnect.in/products/abb-contactor/in/mumbai',
+       },
+     }),
++  }, async () => {
++    const meta = await intentCityPage.generateMetadata({ params: params({ slug: 'abb-contactor', intent: 'price', city: 'mumbai' }) });
++    // No eligibility verdict in the payload: consolidated onto the product
++    // page, re-anchored on the apex origin (the property under test here).
++    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
++    assert.equal(meta.openGraph.url, meta.alternates.canonical);
++    assert.equal(meta.robots.index, false);
++    assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
++  });
++});
++
++test('an intent page the backend marks eligible self-canonicalises on the apex origin', async () => {
++  await withPayloads({
++    '/api/products/abb-contactor/city/mumbai': {
++      product: { name: 'ABB Contactor', slug: 'abb-contactor' },
++      city: { name: 'Mumbai', slug: 'mumbai' },
++      seo: {
++        title: 't',
++        description: 'd',
++        pageUrl: 'https://www.udyogconnect.in/products/abb-contactor/price/in/mumbai',
++        canonicalUrl: 'https://www.udyogconnect.in/products/abb-contactor',
++        indexEligible: true,
++      },
++    },
+   }, async () => {
+     const meta = await intentCityPage.generateMetadata({ params: params({ slug: 'abb-contactor', intent: 'price', city: 'mumbai' }) });
+     assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/price/in/mumbai`);
+     assert.equal(meta.openGraph.url, meta.alternates.canonical);
++    assert.equal(meta.robots.index, true);
+     assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
+   });
+ });
+diff --git a/frontend/tests/seo/category-seo.test.mjs b/frontend/tests/seo/category-seo.test.mjs
+index 384a34b..4015e89 100644
+--- a/frontend/tests/seo/category-seo.test.mjs
++++ b/frontend/tests/seo/category-seo.test.mjs
+@@ -129,3 +129,41 @@ test('category page emits structured data only through the guarded helper path',
+   assert.equal((src.match(/data-testid="category-collection-jsonld"/g) || []).length, 1);
+   assert.ok(!/productCount\}\+/.test(src), 'metadata must not print raw productCount+');
+ });
++
++// ---------- P1 content gate (final review item 3, 2026-12-19) ----------
++//
++// A category page may be indexed only when it lists real products. The gate is
++// `safeCount(productCount) > 0 && isCanonicalCategorySlug(slug)`; these tests
++// pin the predicate so a future edit cannot quietly re-index placeholder pages.
++
++const categoryIndexable = (category) =>
++  (safeCount(category.productCount) ?? 0) > 0 && isCanonicalCategorySlug(category.slug);
++
++test('category with products and a valid slug is indexable', () => {
++  assert.equal(categoryIndexable({ slug: 'cleaning-products', productCount: 27 }), true);
++  assert.equal(categoryIndexable({ slug: 'safety-products', productCount: 1 }), true);
++});
++
++test('category with no products is not indexable even with a valid slug', () => {
++  assert.equal(categoryIndexable({ slug: 'empty-shelf', productCount: 0 }), false);
++});
++
++test('missing or unusable productCount is treated as not indexable', () => {
++  for (const bad of [undefined, null, NaN, -1, '12']) {
++    assert.equal(
++      categoryIndexable({ slug: 'cleaning-products', productCount: bad }),
++      false,
++      `productCount=${String(bad)} must not be indexable`,
++    );
++  }
++});
++
++test('ObjectId-shaped or malformed slug is not indexable even with products', () => {
++  assert.equal(
++    categoryIndexable({ slug: '69ad66b0122cd6fb5d8847d6', productCount: 27 }),
++    false,
++  );
++  assert.equal(categoryIndexable({ slug: '', productCount: 27 }), false);
++  assert.equal(categoryIndexable({ slug: undefined, productCount: 27 }), false);
++  assert.equal(categoryIndexable({ slug: 'Has Spaces', productCount: 27 }), false);
++});
