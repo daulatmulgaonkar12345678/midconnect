@@ -1923,9 +1923,6 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         masked_uid = f"{firebaseUid[:8]}...{firebaseUid[-4:]}" if len(firebaseUid) > 12 else firebaseUid
         logger.info(f"🔐 Auth: firebaseUid={masked_uid}")
         
-        # Store decoded token for admin claim check
-        firebase_admin_claim = decoded_token.get('admin', False)
-        
         # Get user from MongoDB - SSOT: Use camelCase field name
         user = await db.users.find_one({"firebaseUid": firebaseUid})
         
@@ -1987,9 +1984,6 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
             logger.info(f"🔐 Auth: Created user: {email}, isEmailVerified={is_email_verified}")
         else:
             logger.info(f"🔐 Auth: User found in DB for firebaseUid={masked_uid}")
-        
-        # Attach Firebase admin claim to user object for require_admin check
-        user["_firebase_admin_claim"] = firebase_admin_claim
         
         return serialize_doc(user)
     except HTTPException:
@@ -2116,43 +2110,26 @@ async def require_admin(credentials: HTTPAuthorizationCredentials = Depends(secu
     """
     Require platform admin for admin-only endpoints.
 
-    Authorization is a DUAL CHECK and neither half alone is sufficient:
+    MongoDB is the single source of truth for platform-admin authorization:
+    only a user document with the server-controlled ``isAdmin: true`` flag
+    receives admin access. Firebase is still used to authenticate the user's
+    identity, but no Firebase custom admin claim is required.
 
-    1. ``admin: true`` in the *verified* Firebase ID token. This is a trusted
-       claim: it is minted server-side by Firebase, it never travels from the
-       client or the database, and ``get_current_user`` only attaches it after
-       ``verify_firebase_token`` has validated the token signature.
-    2. ``isAdmin: true`` on the MongoDB user document. This is the revocable
-       half: clearing it removes access immediately without touching Firebase.
-
-    A database flag alone must never grant platform admin — an account holding
-    ``users.isAdmin: true`` whose token carries no admin claim is DENIED. There
-    is no bootstrap exemption and no development bypass; the provisioning path
-    is ``scripts/provision_admin_claim.py``, run once per admin at deployment.
+    The flag is protected from ordinary profile updates and must only be
+    changed through trusted administrative provisioning/management paths.
 
     The account must also be usable: suspended, disabled, banned, deactivated or
-    archived admins are denied even when both flags are present.
+    archived admins are denied.
     """
     user = await require_auth(credentials)
 
-    # Half 1 — trusted claim from the verified token (cannot be set by a client
-    # request or by a database write).
-    firebase_admin_claim = user.get("_firebase_admin_claim") is True
-
-    # Half 2 — revocable database flag (SSOT: camelCase).
     mongodb_is_admin = user.get("isAdmin") is True
 
     structured_logger.info(
         "admin_auth_check",
         user_email=user.get('email'),
-        firebase_claim=firebase_admin_claim,
         mongodb_flag=mongodb_is_admin,
     )
-
-    if not firebase_admin_claim:
-        # Either the token has no admin claim, or it was never verified as one.
-        metrics.record_auth_failure("admin_claim_missing")
-        raise HTTPException(status_code=403, detail="Admin access required")
 
     if not mongodb_is_admin:
         metrics.record_auth_failure("admin_access_denied")
