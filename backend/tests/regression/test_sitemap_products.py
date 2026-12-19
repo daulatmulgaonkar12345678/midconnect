@@ -37,9 +37,10 @@ async def _eligible_listing(db, tag, product_id, status="active"):
     seller_id = ObjectId()
     await db.users.insert_one({
         "_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+        "accountStatus": "active", "isActive": True,
         "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
         "sellerStatus": "active",
-    })
+        "canLogin": True, "profileComplete": True, "isEmailVerified": True, "status": "active"})
     await db.sellerListings.insert_one({
         "tag": tag, "status": status, "isActive": status == "active",
         "productId": product_id, "sellerId": seller_id, "city": "pune",
@@ -50,7 +51,7 @@ def _product(tag, slug, **fields):
     # Publishable under the central policy: a category exists and the product's
     # seoCategoryVersion matches its integer seoVersion (both 1 here).
     doc = {"_id": ObjectId(), "tag": tag, "name": "p", "slug": slug, "isActive": True,
-           "seoValidationStatus": "APPROVED", "categoryId": _CATEGORY_ID,
+           "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "categoryId": _CATEGORY_ID,
            "seoCategoryVersion": 1}
     doc.update(fields)
     return doc

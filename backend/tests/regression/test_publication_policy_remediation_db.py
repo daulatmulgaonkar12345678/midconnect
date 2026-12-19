@@ -28,8 +28,22 @@ pytestmark = pytest.mark.skipif(
     reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
 )
 
-VERIFIED = {"sellerStatus": "active", "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
-UNVERIFIED = {"sellerStatus": "active", "gst": {"status": "pending", "verified": False}}
+# Nominally eligible sellers must explicitly carry the canonical account fields
+# (accountStatus == "active", isActive True); the policy fails closed without them.
+# The public eligibility baseline: a seller satisfying all NINE public conditions.
+# canLogin / profileComplete / email verification are deliberately NOT among them:
+# they must never hide an already published product.
+# VERIFIED differs only in its GST block; every other condition holds for both, so
+# a test that seeds VERIFIED gets a publicly eligible seller.
+_ELIGIBLE_ACCOUNT = {
+    "accountStatus": "active", "isActive": True, "sellerStatus": "active",
+    "status": "active", "canLogin": True, "deletedAt": None,
+    "profileComplete": True, "isEmailVerified": True,
+}
+VERIFIED = {**_ELIGIBLE_ACCOUNT,
+            "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
+UNVERIFIED = {**_ELIGIBLE_ACCOUNT,
+              "gst": {"number": "27AAAAA0000A1Z5", "status": "pending", "verified": False}}
 ACTIVE = {"status": "active", "isActive": True}
 
 
@@ -86,7 +100,10 @@ async def _product(db, *, name, slug, seo="APPROVED", category=None, **extra):
     doc = {
         "_id": pid, "name": name, "slug": slug, "categoryId": cat, "seoCategoryVersion": 1,
         "family": name, "variant": "V", "active": True, "isActive": True,
+        # Genuinely approved by default: the approval names the stored SEO text,
+        # so the publication gate is decided by seller/listing/category state only.
         "status": "active", "seoValidationStatus": seo, "description": name + " desc",
+        "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
         "unit": "pcs", "categoryName": "Pumps", **extra,
     }
     await db.products.insert_one(doc)
@@ -158,11 +175,14 @@ def test_product_by_id_rejects_listing_from_unverified_seller():
 @pytest.mark.parametrize("seller_fields,seo,product_active,expect_visible", [
     (UNVERIFIED, "APPROVED", True, False),                       # 2/3 unverified seller
     (VERIFIED, "APPROVED", True, True),                          # 4 eligible seller
-    (dict(VERIFIED, status="suspended"), "APPROVED", True, False),   # 5 suspended
-    (dict(VERIFIED, isBanned=True), "APPROVED", True, False),        # 6 banned
-    (VERIFIED, "PENDING", True, False),                          # 7 PENDING SEO
-    (VERIFIED, "REJECTED", True, False),                         # 8 REJECTED SEO
-    (VERIFIED, "APPROVED", False, False),                        # 9 inactive product
+    # A deleted product is hidden (productDeleted), an inactive one is not.
+    (dict(VERIFIED, status="suspended"), "APPROVED", True, False),    # 5 suspended
+    (dict(VERIFIED, isBanned=True), "APPROVED", True, False),         # 6 banned
+    # SEO state is retired: PENDING/REJECTED must NOT hide a published product.
+    (VERIFIED, "PENDING", True, True),                           # 7 PENDING SEO
+    (VERIFIED, "REJECTED", True, True),                          # 8 REJECTED SEO
+    # Product lifecycle is retired: an inactive product record still serves.
+    (VERIFIED, "APPROVED", False, True),                         # 9 inactive product
 ])
 def test_publication_matrix_on_product_by_id(seller_fields, seo, product_active, expect_visible):
     slug = "matrix-" + uuid.uuid4().hex[:6]
@@ -181,16 +201,31 @@ def test_publication_matrix_on_product_by_id(seller_fields, seo, product_active,
     _run(_with_app(seed, check))
 
 
-def test_deleted_product_remains_hidden():
+def test_product_lifecycle_flags_only_deletion_hides_a_published_product():
+    """isDeleted / deletedAt hide the product; isActive does not.
+
+    Public visibility is the nine-condition seller rule plus an active listing,
+    and the product record must not be deleted. A product that is merely inactive
+    still serves.
+    """
     async def seed(db):
         sid = await _seller(db, **VERIFIED)
-        pid, _ = await _product(db, name="Deleted Item", slug="deleted-item-x", isDeleted=True)
-        await _listing(db, pid, sid)
-        return pid
+        deleted, _ = await _product(db, name="Deleted Item", slug="deleted-item-x", isDeleted=True)
+        await _listing(db, deleted, sid)
+        soft, _ = await _product(db, name="Soft Deleted Item", slug="soft-deleted-item-x")
+        await db.products.update_one({"_id": soft}, {"$set": {"deletedAt": "2026-01-01T00:00:00Z"}})
+        await _listing(db, soft, sid)
+        inactive, _ = await _product(db, name="Inactive Item", slug="inactive-item-x",
+                                     isActive=False, active=False)
+        await _listing(db, inactive, sid)
+        return deleted, soft, inactive
 
-    async def check(client, db, pid):
-        r = await client.get(f"/api/products/{pid}")
-        assert r.status_code == 404, r.text
+    async def check(client, db, ctx):
+        # A deleted product record is not public; the other lifecycle flags are not gates.
+        for label, pid, expected in zip(("isDeleted", "deletedAt", "isActive"), ctx,
+                                        (404, 404, 200)):
+            r = await client.get(f"/api/products/{pid}")
+            assert r.status_code == expected, f"{label}: {r.text[:200]}"
 
     _run(_with_app(seed, check))
 
@@ -268,8 +303,12 @@ def test_autocomplete_suggestions_enforce_seller_eligibility():
             r = await c.get("/api/search/autocomplete", params={"q": "Autocomplete"})
         assert r.status_code == 200, r.text
         texts = [s.get("text") for s in r.json().get("suggestions", [])]
-        assert "Autocomplete Good" in texts, texts
-        assert "Autocomplete Bad" not in texts, texts
+        # Product suggestions only: the fixture also creates a category named after each
+        # product, so a category suggestion matching the same word is correct behaviour.
+        product_texts = [s.get("text") for s in r.json().get("suggestions", [])
+                         if s.get("type") == "product"]
+        assert "Autocomplete Good" in product_texts, texts
+        assert "Autocomplete Bad" not in product_texts, texts
 
     _run(_with_app(seed, check))
 
@@ -300,8 +339,10 @@ def test_similar_products_exclude_ineligible_products():
         urls = [x.get("url", "") for x in r.json().get("internalLinks", {}).get("similarProducts", [])]
         slugs = {u.rsplit("/products/", 1)[-1] for u in urls}
         assert "similar-ok-x" in slugs
+        # Unverified GST still excludes (condition 1) ...
         assert "similar-unverified-x" not in slugs
-        assert "similar-pending-x" not in slugs
+        # ... but a PENDING SEO status no longer does.
+        assert "similar-pending-x" in slugs
 
     _run(_with_app(seed, check))
 
@@ -323,11 +364,13 @@ def test_product_seo_jsonld_excludes_unverified_sellers():
         r = await client.get("/api/products/jsonld-pump-x/seo")
         assert r.status_code == 200, r.text
         body = r.json()
-        # Only the verified seller may contribute an offer; ineligible prices never appear.
+        # Two GST-verified sellers are seeded, but only one is publicly eligible: the
+        # suspended seller fails condition 9. The unverified seller fails 2-4.
         assert body.get("sellerCount") == 1, body.get("sellerCount")
         flat = r.text
         assert '"price": 1' not in flat and '"price":1' not in flat
-        assert '"price": 2' not in flat and '"price":2' not in flat
+        assert '"price": 2' not in flat and '"price":2' not in flat, "the blocked seller's offer must be absent"
+        assert '"price": 30' in flat or '"price":30' in flat
 
     _run(_with_app(seed, check))
 
@@ -425,26 +468,80 @@ def test_generated_seo_satisfies_current_validation_rules():
 # ------------------------------------------------- GST parity, Python vs Mongo (21)
 
 _GST_CASES = [
-    ({"sellerStatus": "active", "gst": {"verified": True, "status": "pending"}}, True),     # 1 verified flag
-    ({"sellerStatus": "active", "gst": {"status": "verified"}}, True),                       # 2 status only
-    ({"gst": {"status": "pending", "verified": False}}, False),    # 3 pending GST
-    (dict(VERIFIED, status="suspended"), False),                   # 4 suspended
-    (dict(VERIFIED, status="banned"), False),                      # 5 banned
-    (dict(VERIFIED, isSuspended=True), False),
-    (dict(VERIFIED, isBanned=True), False),
+    # The full public seller eligibility rule, one condition at a time. Every row
+    # starts from VERIFIED (all nine conditions hold) and breaks exactly one.
+    (VERIFIED, True),                                              # baseline
+    (dict(VERIFIED, roles=[]), False),                             # 1 role
+    (dict(VERIFIED, gst={"number": "27AAAAA0000A1Z5", "status": "verified", "verified": False}), False),   # 2 gst.verified
+    (dict(VERIFIED, gst={"status": "verified", "verified": True}), False),                                  # 3 gst.number missing
+    (dict(VERIFIED, gst={"number": 27, "status": "verified", "verified": True}), False),                  # 3 gst.number not a string
+    (dict(VERIFIED, gst={"number": "27AAAAA0000A1Z5", "status": "pending", "verified": True}), False),     # 4 gst.status
+    (dict(VERIFIED, gst={"number": "27AAAAA0000A1Z5", "verified": True}), False),                          # 4 gst.status missing
+    (dict(VERIFIED, gst={"number": "27AAAAA0000A1Z5", "status": "verified", "verified": "true"}), False),  # 2 string never authorises
+    (dict(VERIFIED, status="pending"), False),                    # 5 status
+    (dict(VERIFIED, accountStatus="inactive"), False),            # 6 accountStatus
+    (dict(VERIFIED, isActive=False), False),                       # 7 isActive
+    (dict(VERIFIED, deletedAt="2026-01-01T00:00:00Z"), False),     # 8 deletedAt
+    (dict(VERIFIED, isBanned=True), False),                        # 9 isBanned
+    (dict(VERIFIED, isSuspended=True), False),                     # 9 isSuspended
+    (dict(VERIFIED, status="suspended"), False),                   # 9 suspended
+    (dict(VERIFIED, status="banned"), False),                      # 9 banned
+    # sellerStatus is deliberately NOT read by the public rule.
+    (dict(VERIFIED, sellerStatus="pending"), True),
+    (dict(VERIFIED, sellerStatus=None), True),
+    # Neither is email verification: the older email spelling is irrelevant too.
+    (dict(VERIFIED, isEmailVerified=None, emailVerified=True), True),
+    (dict(VERIFIED, isEmailVerified=True), True),
 ]
 
 
-@pytest.mark.parametrize("seller_fields,expected", _GST_CASES)
-def test_gst_parity_python_and_mongo_agree(seller_fields, expected):
-    from services.publication_eligibility import publishable_seller_match, seller_is_publishable
+# Fields that must NOT hide an otherwise eligible seller. Asserted separately so
+# the parity table above stays about conditions that do.
+_NON_GATING_CASES = [
+    (dict(VERIFIED, isEmailVerified=False, emailVerified=False), True),   # email never hides
+    (dict(VERIFIED, canLogin=False), True),                               # canLogin
+    (dict(VERIFIED, canLogin=None), True),                                # canLogin missing
+    (dict(VERIFIED, profileComplete=False), True),                        # profile
+    (dict(VERIFIED, profileComplete=None), True),                         # profile missing
+]
+
+
+@pytest.mark.parametrize("seller_fields,expected", _NON_GATING_CASES)
+def test_non_gating_fields_do_not_hide_python_or_mongo(seller_fields, expected):
+    """Email, canLogin and profile state never hide an eligible seller.
+
+    Both the Python predicate and the Mongo twin must agree that these are not
+    visibility conditions.
+    """
+    from services.publication_eligibility import publishable_seller_match, seller_is_publicly_visible
 
     async def seed(db):
         return await _seller(db, **seller_fields)
 
     async def check(client, db, sid):
         doc = await db.users.find_one({"_id": sid})
-        assert seller_is_publishable(doc) is expected
+        assert seller_is_publicly_visible(doc) is expected
+        wrapped = await db.users.aggregate([
+            {"$match": {"_id": sid}},
+            {"$project": {"_id": 0, "seller": "$$ROOT"}},
+            {"$match": publishable_seller_match("seller")},
+        ]).to_list(None)
+        assert (len(wrapped) == 1) is expected, wrapped
+
+    _run(_with_app(seed, check))
+
+
+@pytest.mark.parametrize("seller_fields,expected", _GST_CASES)
+def test_gst_parity_python_and_mongo_agree(seller_fields, expected):
+    """The public Python predicate and the Mongo twin agree on every condition."""
+    from services.publication_eligibility import publishable_seller_match, seller_is_publicly_visible
+
+    async def seed(db):
+        return await _seller(db, **seller_fields)
+
+    async def check(client, db, sid):
+        doc = await db.users.find_one({"_id": sid})
+        assert seller_is_publicly_visible(doc) is expected
         # Evaluate the real Mongo helper: wrap the seller under "seller" and match.
         wrapped = await db.users.aggregate([
             {"$match": {"_id": sid}},
@@ -452,6 +549,27 @@ def test_gst_parity_python_and_mongo_agree(seller_fields, expected):
             {"$match": publishable_seller_match("seller")},
         ]).to_list(None)
         assert (len(wrapped) == 1) is expected, wrapped
+
+    _run(_with_app(seed, check))
+
+
+def test_governance_flags_deny_visibility_and_authorization_alike():
+    """The public and authorization predicates both reject a blocked account.
+
+    They remain separate predicates with separate reasons, but a blocked seller
+    is excluded from both.
+    """
+    from services.publication_eligibility import seller_is_publishable, seller_is_publicly_visible
+
+    async def seed(db):
+        return await _seller(db, **dict(VERIFIED, status="suspended", isBanned=True))
+
+    async def check(client, db, sid):
+        doc = await db.users.find_one({"_id": sid})
+        # Public visibility: condition 9 (no governance block) fails.
+        assert seller_is_publicly_visible(doc) is False
+        # Authorization: the governance flags still deny seller privileges.
+        assert seller_is_publishable(doc) is False
 
     _run(_with_app(seed, check))
 
@@ -465,35 +583,43 @@ def test_seo_aggregation_counts_only_eligible_active_listings():
         suspended = await _seller(db, **dict(VERIFIED, status="suspended"))
         pid, _ = await _product(db, name="Agg Pump", slug="agg-pump-x")
         await _listing(db, pid, good, price=40, moq=5, city="pune")
-        await _listing(db, pid, good, price=1, isActive=False, city="mumbai")   # inactive listing
+        await _listing(db, pid, good, price=1, isActive=False, city="pune")     # inactive listing
         await _listing(db, pid, unverified, price=2, city="delhi")
-        await _listing(db, pid, suspended, price=3, city="chennai")
+        await _listing(db, pid, suspended, price=3, city="pune")
         return pid
 
     async def check(client, db, pid):
         r = await client.get("/api/products/agg-pump-x/seo")
         assert r.status_code == 200, r.text
         body = r.json()
+        # Only the healthy seller is publicly eligible: the suspended one fails
+        # condition 9, the unverified one fails 2-4. One listing counts.
         assert body["sellerCount"] == 1, body
-        # listingCount is the public ELIGIBLE active listing count (1: only the
-        # verified, live seller's listing). totalActiveListingCount is the internal
-        # all-active count (3, the inactive listing is excluded by isActive).
+        # listingCount is the public ELIGIBLE active listing count (1: the healthy
+        # seller's). The isActive False listing, the unverified seller's and the
+        # blocked seller's listing are all excluded.
         assert body["listingCount"] == 1, body
-        assert body["totalActiveListingCount"] == 3, body
+        # totalActiveListingCount (which would be 3 here: every active listing
+        # regardless of seller GST) is internal diagnostic data and is no longer
+        # part of the public SEO payload.
+        assert "totalActiveListingCount" not in body, body
         assert body["minPrice"] == 40 and body["maxPrice"] == 40, body
         assert body["minMoq"] == 5, body
+        # Only the eligible seller's listing is in pune.
         assert body["availableCities"] == ["pune"], body
         assert set(body["sellersByCity"].keys()) == {"pune"}, body["sellersByCity"]
-        # Ineligible listing data must not reach structured public fields. Free text
-        # (seoContent) may name static city landing links, so it is not inspected here.
-        assert not {"delhi", "chennai", "mumbai"} & set(body["availableCities"])
-        assert not any(c in body["sellersByCity"] for c in ("delhi", "chennai", "mumbai"))
-        assert body["minPrice"] not in (1, 2, 3), body["minPrice"]
-        # JSON-LD offers come only from the eligible seller's listing (price 40).
+        assert body["sellersByCity"]["pune"] and len(body["sellersByCity"]["pune"]) == 1, body["sellersByCity"]
+        assert {s["lowestPrice"] for s in body["sellersByCity"]["pune"]} == {40}
+        # The unverified seller's city must not reach structured public fields.
+        assert "delhi" not in body["availableCities"]
+        assert "delhi" not in body["sellersByCity"]
+        assert body["minPrice"] != 2, body["minPrice"]
+        # JSON-LD offers carry the eligible seller's price, never a blocked or
+        # unverified seller's.
         offers = str(body.get("jsonLd", {}))
         assert "40" in offers, offers[:200]
-        for bad in ("'price': 1", "'price': 2", "'price': 3"):
-            assert bad not in offers, bad
+        assert "'price': 2" not in offers and "'price':2" not in offers, offers[:300]
+        assert "'price': 3" not in offers and "'price':3" not in offers, offers[:300]
 
     _run(_with_app(seed, check))
 
@@ -502,13 +628,13 @@ def test_seo_aggregation_counts_only_eligible_active_listings():
 
 @pytest.mark.parametrize("seo,seller_fields,product_extra,visible", [
     ("APPROVED", VERIFIED, {}, True),
-    ("PENDING", VERIFIED, {}, False),
-    ("REJECTED", VERIFIED, {}, False),
-    (None, VERIFIED, {}, False),                                   # missing SEO status
-    ("APPROVED", UNVERIFIED, {}, False),                           # no eligible listing
-    ("APPROVED", VERIFIED, {"isDeleted": True}, False),
+    ("PENDING", VERIFIED, {}, True),                               # SEO state is retired
+    ("REJECTED", VERIFIED, {}, True),
+    (None, VERIFIED, {}, True),                                    # missing SEO status
+    ("APPROVED", UNVERIFIED, {}, False),                           # condition 1 fails
+    ("APPROVED", VERIFIED, {"isDeleted": True}, False),           # deleted products are hidden
     ("APPROVED", VERIFIED, {"deletedAt": "2026-01-01"}, False),
-    ("APPROVED", VERIFIED, {"isActive": False}, False),
+    ("APPROVED", VERIFIED, {"isActive": False}, True),
 ])
 def test_product_visibility_matrix_public_detail(seo, seller_fields, product_extra, visible):
     slug = "vis-" + uuid.uuid4().hex[:6]

@@ -79,17 +79,18 @@ def seeded(app_module, shared_client):
     docs = [
         # Publicly visible: SEO-approved (publication policy). A product without approval is excluded.
         {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-b", "isActive": True,
-         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1},
+         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "seoCategoryVersion": 1},
         {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-a", "isActive": True,
-         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1},
+         "categoryId": SMPH_CATEGORY_ID, "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "seoCategoryVersion": 1},
         {"_id": ObjectId(), "tag": tag, "name": "p", "slug": f"{tag}-hidden", "isActive": False},
     ]
     client = shared_client
     # Eligible supply for the two visible products: a GST-verified seller with an active listing.
     seller_id = ObjectId()
     users = [{"_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+              "accountStatus": "active", "isActive": True,
               "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
-               "sellerStatus": "active"}]
+               "sellerStatus": "active", "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True, "status": "active"}]
     listings = [
         {"tag": tag, "productId": d["_id"], "sellerId": seller_id, "status": "active", "isActive": True}
         for d in docs[:2]

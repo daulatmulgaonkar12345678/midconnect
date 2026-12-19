@@ -2,10 +2,17 @@
 Public discovery visibility (disposable MongoDB only, 127.0.0.1:27117).
 
 Every public product read must apply the one publication policy
-(services/publication_eligibility). A product that the detail API rejects
-(SEO not APPROVED, deleted, or deactivated) must also be absent from every
-public discovery route. These tests call the REAL route handlers in server.py
-through httpx, with server.db pointed at an isolated throwaway database.
+(services/publication_eligibility): the seller's ``users.gst.verified is True``
+plus an active listing (``status == "active"``, ``isActive is True``). A product
+that the detail API rejects for failing one of those two conditions must also be
+absent from every public discovery route.
+
+A product that fails only a RETIRED condition (SEO status, product lifecycle,
+category SEO version, seller governance) must stay visible everywhere; the
+matrix at the end of this file asserts that route by route.
+
+These tests call the REAL route handlers in server.py through httpx, with
+server.db pointed at an isolated throwaway database.
 """
 import asyncio
 import os
@@ -39,13 +46,28 @@ def _run(coro):
 
 
 async def _seed(db):
-    """Two products in one category. GOOD: approved, eligible seller. BAD: SEO rejected."""
+    """Two products in one category.
+
+    GOOD: GST-verified seller with an active listing -> public.
+    BAD: its only seller's GST is unverified -> hidden (condition 1 fails).
+    """
     seller = ObjectId()
     await db.users.insert_one({
         "_id": seller, "roles": ["seller"], "isSeller": True,
         "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
         "profile": {"city": "pune"},  # canonical seller city
-        "sellerStatus": "active",
+        "status": "active", "sellerStatus": "active", "accountStatus": "active", "isActive": True,
+        "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True,
+    })
+    # The hidden seller differs from the good one only in GST verification, so the
+    # exclusion can only come from that condition.
+    unverified = ObjectId()
+    await db.users.insert_one({
+        "_id": unverified, "roles": ["seller"], "isSeller": True,
+        "gst": {"number": "27AAAAA0000A1Z5", "status": "pending", "verified": False},
+        "profile": {"city": "pune"},
+        "status": "active", "sellerStatus": "active", "accountStatus": "active", "isActive": True,
+        "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True,
     })
     good, bad = ObjectId(), ObjectId()
     base = {
@@ -53,16 +75,14 @@ async def _seed(db):
         "active": True, "isActive": True, "status": "active",
         "description": "centrifugal pump", "unit": "pcs",
     }
-    # Category version gate: the category carries a version and the approved product is
-    # stamped with it, as the SEO worker would leave it.
     await db.categories.insert_one({"_id": CATEGORY_ID, "name": "Pumps", "seoVersion": 1})
     await db.products.insert_one({**base, "_id": good, "name": "Good Pump", "slug": GOOD_SLUG,
-                                  "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1})
+                                  "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "seoCategoryVersion": 1})
     await db.products.insert_one({**base, "_id": bad, "name": "Bad Pump", "slug": BAD_SLUG,
                                   "seoValidationStatus": "REJECTED"})
-    for pid in (good, bad):
+    for pid, sid in ((good, seller), (bad, unverified)):
         await db.sellerListings.insert_one({
-            "status": "active", "isActive": True, "productId": pid, "sellerId": seller,
+            "status": "active", "isActive": True, "productId": pid, "sellerId": sid,
             "categoryId": CATEGORY_ID, "categoryName": "Pumps", "productName": "x",
             "city": "pune", "pricingTiers": [{"minQty": 1, "pricePerUnit": 10}],
             "images": [], "createdAt": None, "updatedAt": None,
@@ -127,7 +147,7 @@ def _ids(payload):
     return found
 
 
-def test_rejected_product_absent_from_every_discovery_route():
+def test_product_failing_a_public_condition_is_absent_from_every_discovery_route():
     async def check(client, good, bad):
         # The detail API must reject the BAD product (the reference policy).
         r = await client.get(f"/api/products/{bad}")
@@ -163,7 +183,9 @@ async def _seed_with_seller(db, *, seller_fields, listing_fields, seo, slug):
     await db.products.insert_one({
         "_id": pid, "name": "Matrix Pump", "slug": slug, "categoryId": CATEGORY_ID,
         "family": "Pump", "variant": "Matrix", "active": True, "isActive": True,
-        "status": "active", "seoValidationStatus": seo, "description": "matrix pump", "unit": "pcs",
+        "status": "active", "seoValidationStatus": seo, "seoContentVersion": "cv1",
+        "seoValidatedContentVersion": "cv1",
+        "description": "matrix pump", "unit": "pcs",
         "seoCategoryVersion": 1,
     })
     await db.sellerListings.insert_one({
@@ -174,7 +196,9 @@ async def _seed_with_seller(db, *, seller_fields, listing_fields, seo, slug):
     return pid
 
 
-VERIFIED = {"sellerStatus": "active", "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
+VERIFIED = {"status": "active", "sellerStatus": "active", "accountStatus": "active", "isActive": True,
+            "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True,
+            "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
 UNVERIFIED = {"gst": {"status": "pending", "verified": False}}
 SUSPENDED = {**VERIFIED, "status": "suspended"}
 BANNED = {**VERIFIED, "isBanned": True}
@@ -184,14 +208,19 @@ INACTIVE_LISTING = {"status": "inactive", "isActive": False}
 
 @pytest.mark.parametrize("seller_fields,listing_fields,seo,expect_visible", [
     (VERIFIED, ACTIVE_LISTING, "APPROVED", True),
-    (VERIFIED, ACTIVE_LISTING, "PENDING", False),
-    (VERIFIED, ACTIVE_LISTING, "REJECTED", False),
-    (VERIFIED, ACTIVE_LISTING, None, False),          # SEO missing: fail closed
-    (VERIFIED, ACTIVE_LISTING, "UNKNOWN_X", False),   # unknown status: fail closed
-    (UNVERIFIED, ACTIVE_LISTING, "APPROVED", False),  # GST not verified
-    (SUSPENDED, ACTIVE_LISTING, "APPROVED", False),   # suspended seller
-    (BANNED, ACTIVE_LISTING, "APPROVED", False),      # banned seller
-    (VERIFIED, INACTIVE_LISTING, "APPROVED", False),  # inactive listing
+    # SEO state is retired: none of these hide a published product any more.
+    (VERIFIED, ACTIVE_LISTING, "PENDING", True),
+    (VERIFIED, ACTIVE_LISTING, "REJECTED", True),
+    (VERIFIED, ACTIVE_LISTING, None, True),           # SEO missing
+    (VERIFIED, ACTIVE_LISTING, "UNKNOWN_X", True),    # unknown status
+    (UNVERIFIED, ACTIVE_LISTING, "APPROVED", False),  # condition 2: GST not verified
+    # A governance block is conditions 12-14, so a published product is hidden.
+    (SUSPENDED, ACTIVE_LISTING, "APPROVED", False),
+    (BANNED, ACTIVE_LISTING, "APPROVED", False),
+    # Condition 2: the listing must be active AND isActive.
+    (VERIFIED, INACTIVE_LISTING, "APPROVED", False),
+    (VERIFIED, {"status": "draft", "isActive": True}, "APPROVED", False),
+    (VERIFIED, {"status": "active"}, "APPROVED", False),   # isActive missing
 ])
 def test_seller_listing_and_seo_states_on_discovery(seller_fields, listing_fields, seo, expect_visible):
     slug = "matrix-pump-" + uuid.uuid4().hex[:6] + "-supplier-india"
@@ -216,21 +245,21 @@ def test_seller_listing_and_seo_states_on_discovery(seller_fields, listing_field
     assert visible is expect_visible
 
 
-def test_city_and_cities_routes_hide_rejected_product():
+def test_city_and_cities_routes_hide_ineligible_product():
     async def check(client, good, bad):
-        # Rejected product: city and cities pages must 404 exactly like not-found.
+        # Unverified-GST product: city and cities pages must 404 like not-found.
         r = await client.get(f"/api/products/{BAD_SLUG}/city/pune")
         assert r.status_code == 404, r.text
         r = await client.get(f"/api/products/{BAD_SLUG}/cities")
         assert r.status_code == 404, r.text
-        # Approved product: its city page is served (guards against over-blocking).
+        # Visible product: its city page is served (guards against over-blocking).
         r = await client.get(f"/api/products/{GOOD_SLUG}/city/pune")
         assert r.status_code == 200, r.text
 
     _run(_with_app(_seed, check))
 
 
-def test_enterprise_search_excludes_rejected_product():
+def test_enterprise_search_excludes_ineligible_product():
     async def check(client, good, bad):
         r = await client.get("/api/search", params={"q": "pump"})
         assert r.status_code == 200, r.text

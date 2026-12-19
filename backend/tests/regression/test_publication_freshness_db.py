@@ -1,7 +1,15 @@
 """
-H1 regression (disposable MongoDB only): an APPROVED product becomes non-public
-after an SEO-relevant source change, stays non-public until revalidated, and
-seller/admin reads still see it.
+H1 regression (disposable MongoDB only): SEO freshness bookkeeping is preserved,
+but it no longer decides public visibility.
+
+The SEO pipeline still stamps PENDING on an SEO-relevant source change and the
+worker still re-approves the regenerated text. What changed with the approved
+public policy is the consequence: an APPROVED product no longer becomes
+non-public when its source changes, its approval binding is unbound/outdated, or
+its worker fails. Public visibility is decided only by
+
+    (1) the listing's seller has users.gst.verified is True, and
+    (2) an active sellerListings row (status == "active", isActive is True).
 
 Runs against PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME (127.0.0.1:27117,
 midconnect_phase1_test...). Skips when unset.
@@ -19,7 +27,11 @@ sys.path.insert(0, _BACKEND)
 sys.path.insert(0, os.path.join(_BACKEND, "tests"))
 
 from phase1_db_guard import validate_test_target  # noqa: E402
-from services.publication_eligibility import PRODUCT_VISIBLE_FILTER, with_product_visibility  # noqa: E402
+from services.publication_eligibility import (  # noqa: E402
+    PRODUCT_VISIBLE_FILTER,
+    product_visible_filter,
+    with_product_visibility,
+)
 from services.seo_content_validation import SEO_STATUS_PENDING  # noqa: E402
 from services.seo_source_fingerprint import (  # noqa: E402
     PRODUCT_SOURCE_FIELDS,
@@ -62,6 +74,8 @@ def _approved_product(**overrides):
         "attributes": {"phase": "3"}, "categoryId": ObjectId(), "slug": "industrial-pump",
         "isActive": True, "isDeleted": False, "deletedAt": None,
         "seoValidationStatus": "APPROVED", "seoSourceFingerprint": "fp-1",
+        # Genuinely approved: the approval names the stored SEO text (cv1).
+        "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
         "seoCategoryVersion": 1,
     }
     doc.update(overrides)
@@ -79,16 +93,20 @@ async def _is_public(db, product_id):
     return await db.products.find_one(with_product_visibility({"_id": product_id})) is not None
 
 
-def test_approved_product_is_public_until_source_change():
+def test_approved_product_stays_public_across_an_seo_relevant_change():
+    """The SEO stamp is revoked, but the product record is still returned."""
     async def go():
         h = _Harness()
         try:
             pid = ObjectId()
             await h.db.products.insert_one(_approved_product(_id=pid))
-            assert await _is_public(h.db, pid), "approved product must be public"
+            assert await _is_public(h.db, pid), "an existing product record must be public"
             await _apply_route_write(h.db, pid, {"name": "Renamed Pump"})
-            assert not await _is_public(h.db, pid), "approved product must be hidden after SEO-relevant change"
-            # Seller/admin reads (unfiltered by visibility) still see the product.
+            # The SEO bookkeeping did happen ...
+            doc = await h.db.products.find_one({"_id": pid})
+            assert doc["seoValidationStatus"] == SEO_STATUS_PENDING, "SEO revocation must still run"
+            # ... and it does not hide the product.
+            assert await _is_public(h.db, pid), "SEO state must not hide a published product"
             assert await h.db.products.find_one({"_id": pid}) is not None
         finally:
             await h.cleanup()
@@ -96,7 +114,7 @@ def test_approved_product_is_public_until_source_change():
 
 
 @pytest.mark.parametrize("field", sorted(SEO_INVALIDATING_PRODUCT_FIELDS))
-def test_each_source_field_change_hides_approved_product(field):
+def test_each_source_field_change_keeps_the_product_visible(field):
     value = {"categoryId": ObjectId(), "specifications": {"power": "9 kW"},
              "attributes": {"phase": "1"}}.get(field, "changed value")
 
@@ -107,7 +125,7 @@ def test_each_source_field_change_hides_approved_product(field):
             await h.db.products.insert_one(_approved_product(_id=pid))
             assert await _is_public(h.db, pid)
             await _apply_route_write(h.db, pid, {field: value})
-            assert not await _is_public(h.db, pid), f"{field} change must hide approved product"
+            assert await _is_public(h.db, pid), f"{field} change must not hide the product"
         finally:
             await h.cleanup()
     _run(go())
@@ -126,22 +144,32 @@ def test_non_source_write_keeps_product_public():
     _run(go())
 
 
-def test_revalidation_restores_public_visibility():
+def test_revalidation_bookkeeping_is_unchanged():
+    """The SEO worker still re-approves; that is reporting, not visibility."""
     async def go():
         h = _Harness()
         try:
             pid = ObjectId()
             await h.db.products.insert_one(_approved_product(_id=pid))
             await _apply_route_write(h.db, pid, {"manufacturer": "Other"})
-            assert not await _is_public(h.db, pid)
-            # Worker revalidation approves the regenerated text again.
-            await h.db.products.update_one({"_id": pid}, {"$set": {"seoValidationStatus": "APPROVED"}})
             assert await _is_public(h.db, pid)
+            await h.db.products.update_one({"_id": pid}, {"$set": {
+                "seoValidationStatus": "APPROVED", "seoValidatedContentVersion": "cv1"}})
+            assert await _is_public(h.db, pid)
+            doc = await h.db.products.find_one({"_id": pid})
+            assert doc["seoValidationStatus"] == "APPROVED"
         finally:
             await h.cleanup()
     _run(go())
 
 
-def test_filter_constant_still_requires_approval():
-    assert PRODUCT_VISIBLE_FILTER["seoValidationStatus"] == "APPROVED"
+def test_visibility_filter_constant_carries_only_the_deletion_clause():
+    """The product half of the policy is deletion only: no SEO, no isActive."""
+    assert PRODUCT_VISIBLE_FILTER == product_visible_filter(), PRODUCT_VISIBLE_FILTER
+    assert PRODUCT_VISIBLE_FILTER == {"isDeleted": {"$ne": True}, "deletedAt": None}, (
+        PRODUCT_VISIBLE_FILTER
+    )
+    assert "seoValidationStatus" not in PRODUCT_VISIBLE_FILTER
+    assert "isActive" not in PRODUCT_VISIBLE_FILTER
+    # The SEO invalidating-field set itself is unchanged: revocation still works.
     assert set(PRODUCT_SOURCE_FIELDS) <= SEO_INVALIDATING_PRODUCT_FIELDS

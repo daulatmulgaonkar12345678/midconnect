@@ -87,7 +87,7 @@ async def _seed_product(db, category_id, *, stamped=None, approved=True, name="P
         "isActive": True,
         "isDeleted": False,
         "deletedAt": None,
-        "seoValidationStatus": "APPROVED" if approved else "PENDING",
+        "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1" if approved else "PENDING",
     }
     if stamped is not None:
         doc["seoCategoryVersion"] = stamped
@@ -99,10 +99,14 @@ async def _seed_listing(db, product_id, *, gst_verified=True, seller_status="act
     seller_id = ObjectId()
     await db.users.insert_one({
         "_id": seller_id,
-        "gst": {"verified": gst_verified},
+        "roles": ["seller"],
+        # A genuinely publishable seller under the central policy: active account.
+        "accountStatus": "active",
+        "isActive": True,
+        "gst": {"verified": gst_verified, "number": "27AAAAA0000A1Z5",
+                "status": "verified" if gst_verified else "pending"},
         "sellerStatus": seller_status,
-        "status": seller_status,
-    })
+        "status": seller_status, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True})
     await db.sellerListings.insert_one({
         "_id": ObjectId(),
         "productId": product_id,
@@ -248,7 +252,12 @@ def test_fanout_resumes_from_cursor_without_duplicating_enqueues():
 
 # --------------------------------------------------- publication gate (DB)
 
-def test_enabled_gate_hides_missing_and_mismatched_category_versions():
+def test_category_version_never_hides_a_published_product():
+    """Matching, stale and missing category stamps are all public.
+
+    The category SEO version is reported for the SEO pipeline; it is not a public
+    visibility condition, so the env flag cannot change the outcome either.
+    """
     async def scenario(db):
         cat = await _seed_category(db, version=2)
         matching = await _seed_product(db, cat, stamped=2, name="Matching")
@@ -257,16 +266,16 @@ def test_enabled_gate_hides_missing_and_mismatched_category_versions():
         for pid in (matching, stale, missing):
             await _seed_listing(db, pid)
         listed = set(await pe.publicly_listed_product_ids(db))
-        assert listed == {matching}
+        assert listed == {matching, stale, missing}
     _run(_with_db(scenario, gate="enforce"))
 
 
-def test_default_gate_is_enforced_when_env_unset():
+def test_default_gate_setting_does_not_affect_publication():
     async def scenario(db):
         cat = await _seed_category(db, version=2)
         stale = await _seed_product(db, cat, stamped=1, name="Stale")
         await _seed_listing(db, stale)
-        assert await pe.publicly_listed_product_ids(db) == []
+        assert await pe.publicly_listed_product_ids(db) == [stale]
     _run(_with_db(scenario, gate=None))
 
 
@@ -278,24 +287,23 @@ def test_disabled_gate_keeps_other_rules_and_ignores_category_version():
         # Other rules still apply: unverified GST listing must stay hidden.
         bad_gst = await _seed_product(db, cat, stamped=None, name="Unverified GST")
         await _seed_listing(db, bad_gst, gst_verified=False)
-        # SEO not approved must stay hidden even with the gate disabled.
+        # Unapproved SEO is published too: SEO status is not a visibility condition.
         unapproved = await _seed_product(db, cat, stamped=None, approved=False, name="Pending SEO")
         await _seed_listing(db, unapproved)
         listed = set(await pe.publicly_listed_product_ids(db))
-        # publicly_listed_product_ids is the seller/listing + category half. SEO approval is
-        # a product-level rule applied by public_product_query, so verify it through that.
         assert listed == {ok, unapproved}
         scoped = await pe.public_product_query(db, {})
         visible = {d["_id"] for d in await db.products.find(scoped).to_list(None)}
-        assert visible == {ok}
+        # The GST-unverified product is the only one hidden.
+        assert visible == {ok, unapproved}
 
 
-def test_missing_category_fails_closed_when_enforced():
+def test_missing_category_does_not_hide_a_published_product():
     async def scenario(db):
         orphan_cat = ObjectId()  # category document does not exist
         pid = await _seed_product(db, orphan_cat, stamped=1, name="Orphan")
         await _seed_listing(db, pid)
-        assert await pe.publicly_listed_product_ids(db) == []
+        assert await pe.publicly_listed_product_ids(db) == [pid]
     _run(_with_db(scenario, gate="enforce"))
 
 

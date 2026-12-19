@@ -42,6 +42,11 @@ from bson import ObjectId
 from functools import lru_cache
 import re
 
+from services.publication_eligibility import (
+    product_visibility_stage,
+    publishable_seller_match,
+)
+
 logger = logging.getLogger("enterprise_search")
 
 # ==================== CONFIGURATION ====================
@@ -339,13 +344,11 @@ class EnterpriseSearchService:
         # ============================================================
         # STEP 5: Build Filter Stage (FILTER FIRST)
         # ============================================================
+        # Canonical public listing predicate: status == "active" AND isActive == true.
+        # No other listing or product field decides public visibility.
         base_filter = {
             "isActive": True,
             "status": "active",
-            "$or": [
-                {"isDeleted": {"$ne": True}},
-                {"isDeleted": {"$exists": False}}
-            ]
         }
         
         filters_applied = {}
@@ -441,8 +444,12 @@ class EnterpriseSearchService:
         })
         
         # ============================================================
-        # STEP 9: Sorting
+        # STEP 9: Rank + eligibility, THEN sort, THEN paginate
         # ============================================================
+        # Sorting and pagination must run on eligible results only, so both the
+        # product (deletion) and seller (nine conditions) eligibility stages are
+        # applied first: otherwise a page of 20 could be half-empty and hasMore
+        # would describe listings that can never be shown.
         sort_options = {
             "relevance": {"rankScore": -1, "createdAt": -1},
             "price_asc": {"minPrice": 1, "rankScore": -1},
@@ -451,20 +458,13 @@ class EnterpriseSearchService:
             "recent": {"createdAt": -1, "rankScore": -1},
         }
         
-        sort_spec = sort_options.get(sort_by, sort_options["relevance"])
-        pipeline.append({"$sort": sort_spec})
-        
-        # ============================================================
-        # STEP 10: Pagination with hasMore detection
-        # ============================================================
-        # Fetch limit+1 to detect if more results exist
-        pipeline.append({"$skip": skip})
-        pipeline.append({"$limit": limit + 1})
-        
         # ============================================================
         # STEP 11: Result Projection (Minimal Payload - Phase 3)
         # ============================================================
-        # Lookup product info - ONLY ACTIVE PRODUCTS
+        # Lookup product info. Conditions 1-3 of the public policy: the product
+        # record must exist and must not be soft-deleted. The shared
+        # product_visibility_stage() below enforces both. The product's own
+        # isActive and its SEO fields are NOT visibility restrictions.
         pipeline.append({
             "$lookup": {
                 "from": "products",
@@ -472,36 +472,46 @@ class EnterpriseSearchService:
                 "foreignField": "_id",
                 "as": "product",
                 "pipeline": [
-                    {"$match": {
-                        "$and": [
-                            {"$or": [
-                                {"isActive": True},
-                                {"isActive": {"$exists": False}}  # Treat missing as active
-                            ]},
-                            {"$or": [
-                                {"isDeleted": {"$ne": True}},
-                                {"isDeleted": {"$exists": False}}
-                            ]}
-                        ]
-                    }},
-                    {"$project": {"name": 1, "slug": 1, "isActive": 1}}
+                    # The deletion fields must survive the lookup: the shared
+                    # product_visibility_stage() below reads them.
+                    {"$project": {"name": 1, "slug": 1, "isActive": 1,
+                                  "isDeleted": 1, "deletedAt": 1}}
                 ]
             }
         })
-        # FILTER OUT listings where product is missing, deleted, or inactive
+        # Keep only listings whose product record exists.
         pipeline.append({"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": False}})
+        # Conditions 1-3: existence and soft-deletion, via the shared filter.
+        pipeline.append(product_visibility_stage("product"))
         
-        # Lookup seller info for badge
+        # Lookup seller info for badge. Public seller eligibility is enforced here
+        # by the shared predicate, so a listing by an ineligible seller (or with no
+        # seller document) is never returned.
         pipeline.append({
             "$lookup": {
                 "from": "users",
                 "localField": "sellerId",
                 "foreignField": "_id",
                 "as": "seller",
-                "pipeline": [{"$project": {"badgeType": 1, "businessName": 1}}]
+                "pipeline": [
+                    {"$match": publishable_seller_match(None)},
+                    {"$project": {"badgeType": 1, "businessName": 1}},
+                ]
             }
         })
-        pipeline.append({"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}})
+        pipeline.append({"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": False}})
+
+        # ============================================================
+        # STEP 10: Sorting, then pagination with hasMore detection
+        # ============================================================
+        sort_spec = sort_options.get(sort_by, sort_options["relevance"])
+        pipeline.append({"$sort": sort_spec})
+
+        # Fetch limit+1 to detect if more results exist. Both lookups above already
+        # narrowed the stream to eligible listings, so hasMore and the approximate
+        # total describe eligible results rather than unfiltered listings.
+        pipeline.append({"$skip": skip})
+        pipeline.append({"$limit": limit + 1})
         
         # Minimal projection for performance
         pipeline.append({
@@ -779,7 +789,7 @@ class EnterpriseSearchService:
             "radius_km": radius_km
         }
         
-        # Build base filter
+        # Build base filter. Canonical public listing predicate only.
         base_filter = {"isActive": True, "status": "active"}
         
         # Add text search if query provided
@@ -894,10 +904,10 @@ class EnterpriseSearchService:
         try:
             pipeline = [
                 {"$match": filter_query},
-                {"$sort": sort_spec or {"rankScore": -1, "createdAt": -1}},
-                {"$skip": skip},
-                {"$limit": limit},
-                # Lookup product - ONLY ACTIVE PRODUCTS
+                # Eligibility BEFORE sort/skip/limit, so a page is never filled by
+                # listings that cannot be shown and hasMore is not inflated.
+                # Lookup product. Conditions 1-3 of the public policy: the record
+                # must exist and must not be soft-deleted.
                 {
                     "$lookup": {
                         "from": "products",
@@ -905,24 +915,36 @@ class EnterpriseSearchService:
                         "foreignField": "_id",
                         "as": "product",
                         "pipeline": [
-                            {"$match": {
-                                "$and": [
-                                    {"$or": [
-                                        {"isActive": True},
-                                        {"isActive": {"$exists": False}}
-                                    ]},
-                                    {"$or": [
-                                        {"isDeleted": {"$ne": True}},
-                                        {"isDeleted": {"$exists": False}}
-                                    ]}
-                                ]
-                            }},
-                            {"$project": {"name": 1, "slug": 1}}
+                            # The deletion fields must survive the lookup: the shared
+                            # product_visibility_stage() below reads them.
+                            {"$project": {"name": 1, "slug": 1,
+                                          "isDeleted": 1, "deletedAt": 1}}
                         ]
                     }
                 },
-                # FILTER OUT listings where product is missing, deleted, or inactive
+                # Keep only listings whose product record exists.
                 {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": False}},
+                # Conditions 1-3: existence and soft-deletion, via the shared filter.
+                product_visibility_stage("product"),
+                # The seller must pass the full public eligibility rule. The inner
+                # join drops listings with no seller document (fail closed).
+                {
+                    "$lookup": {
+                        "from": "users",
+                        "localField": "sellerId",
+                        "foreignField": "_id",
+                        "as": "publicSeller",
+                        "pipeline": [
+                            {"$match": publishable_seller_match(None)},
+                            {"$project": {"_id": 1}}
+                        ]
+                    }
+                },
+                {"$unwind": {"path": "$publicSeller", "preserveNullAndEmptyArrays": False}},
+                # Only now, on eligible listings, do sorting and pagination run.
+                {"$sort": sort_spec or {"rankScore": -1, "createdAt": -1}},
+                {"$skip": skip},
+                {"$limit": limit},
                 {
                     "$project": {
                         "_id": 1,
@@ -997,10 +1019,12 @@ class EnterpriseSearchService:
                 },
                 # Apply additional filters after $geoNear
                 {"$match": {k: v for k, v in base_filter.items() if k not in ["isActive", "status"]}},
-                {"$sort": {"distance": 1}},  # Sort by distance (closest first)
-                {"$skip": skip},
-                {"$limit": limit},
-                # Lookup product - ONLY ACTIVE PRODUCTS
+                # Sort by distance (closest first). Pagination deliberately runs
+                # AFTER the eligibility lookups below, so geo-near applies exactly
+                # the same policy and the same paging semantics as standard geo.
+                {"$sort": {"distance": 1}},
+                # Lookup product. Conditions 1-3 of the public policy: the record
+                # must exist and must not be soft-deleted.
                 {
                     "$lookup": {
                         "from": "products",
@@ -1008,24 +1032,35 @@ class EnterpriseSearchService:
                         "foreignField": "_id",
                         "as": "product",
                         "pipeline": [
-                            {"$match": {
-                                "$and": [
-                                    {"$or": [
-                                        {"isActive": True},
-                                        {"isActive": {"$exists": False}}
-                                    ]},
-                                    {"$or": [
-                                        {"isDeleted": {"$ne": True}},
-                                        {"isDeleted": {"$exists": False}}
-                                    ]}
-                                ]
-                            }},
-                            {"$project": {"name": 1, "slug": 1}}
+                            # The deletion fields must survive the lookup: the shared
+                            # product_visibility_stage() below reads them.
+                            {"$project": {"name": 1, "slug": 1,
+                                          "isDeleted": 1, "deletedAt": 1}}
                         ]
                     }
                 },
-                # FILTER OUT listings where product is missing, deleted, or inactive
+                # Keep only listings whose product record exists.
                 {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": False}},
+                # Conditions 1-3: existence and soft-deletion, via the shared filter.
+                product_visibility_stage("product"),
+                # The seller must pass the full public eligibility rule. The inner
+                # join drops listings with no seller document (fail closed).
+                {
+                    "$lookup": {
+                        "from": "users",
+                        "localField": "sellerId",
+                        "foreignField": "_id",
+                        "as": "publicSeller",
+                        "pipeline": [
+                            {"$match": publishable_seller_match(None)},
+                            {"$project": {"_id": 1}}
+                        ]
+                    }
+                },
+                {"$unwind": {"path": "$publicSeller", "preserveNullAndEmptyArrays": False}},
+                # Only now, on eligible listings, do skip/limit run.
+                {"$skip": skip},
+                {"$limit": limit},
                 # Projection
                 {
                     "$project": {

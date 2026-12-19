@@ -79,6 +79,8 @@ def _seed(client, docs_by_coll):
 def _product(pid, *, status="APPROVED", active=True, deleted=False):
     return {
         "_id": pid, "name": f"P-{pid}", "slug": f"p-{pid}", "seoValidationStatus": status,
+        # Genuinely approved by default: the approval names the stored SEO text.
+        "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
         "isActive": active, "isDeleted": deleted, "deletedAt": None,
         "categoryId": CAT_ID, "seoCategoryVersion": 1,
         "description": "desc", "specifications": {},
@@ -89,7 +91,9 @@ CAT_ID = ObjectId()
 
 
 def _category():
-    # Category document with an integer seoVersion; products are stamped to match (publishable).
+    # A category document. It carries ``seoVersion`` only because the stored SEO
+    # corpus still uses it; the catalog no longer reads it, because a missing or
+    # stale category SEO version must not hide a published product.
     return {"_id": CAT_ID, "name": "Seller Catalog Test", "seoVersion": 1}
 
 
@@ -101,10 +105,18 @@ def _listing(lid, pid, sid, *, status="active", is_active=True):
 
 
 def _seller(sid, slug, *, gst=True, status="active"):
+    """A seller satisfying all NINE public eligibility conditions.
+
+    ``canLogin``, ``profileComplete`` and email verification are deliberately NOT
+    among those conditions: they must never hide an already published product.
+    """
     return {
         "_id": sid, "email": f"{sid}@test.invalid", "roles": ["seller"], "accountStatus": "active",
+        "isActive": True, "canLogin": True, "deletedAt": None, "profileComplete": True,
+        "isEmailVerified": True,
         "sellerSlug": slug, "profile": {"businessName": slug, "city": "Pune"},
-        "gst": {"verified": gst, "status": "verified" if gst else "revoked"},
+        "gst": {"number": "27AAAAA0000A1Z5" if gst else "",
+                "verified": gst, "status": "verified" if gst else "revoked"},
         "sellerStatus": status,
         "status": status,
     }
@@ -139,27 +151,40 @@ def scenario(app_module, client):
                                      "users": [seller], "categories": [category]})
     client.portal.call(insert)
     try:
-        yield {"slug": slug, "sid": sid, "ok": ok, "cat_slug": cat_slug}
+        yield {"slug": slug, "sid": sid, "ok": ok, "cat_slug": cat_slug,
+               "bad_seo": bad_seo, "bad_active": bad_active, "bad_del": bad_del,
+               "bad_list": bad_list, "draft": draft}
     finally:
         client.portal.call(cleanup)
 
 
-def test_public_catalog_lists_only_eligible_products(scenario, client):
+def test_public_catalog_lists_every_product_with_a_published_listing(scenario, client):
+    """SEO status and product inactivity do not restrict the catalog.
+
+    The seller is fully eligible, so every product carrying an active + isActive
+    listing is published: ``ok``, ``bad_seo`` and ``bad_active``. A deleted product
+    is not published, and neither is one whose listing is inactive or a draft.
+    """
     resp = client.get(f"/api/seller-catalog/{scenario['slug']}")
     assert resp.status_code == 200, resp.text[:300]
     body = resp.json()
-    names = [p["productId"] for cat in body["categories"] for p in cat["products"]]
-    assert names == [str(scenario["ok"])]
-    assert body["totalProducts"] == 1
+    names = {p["productId"] for cat in body["categories"] for p in cat["products"]}
+    published = {str(scenario[k]) for k in ("ok", "bad_seo", "bad_active")}
+    assert names == published, names
+    assert str(scenario["bad_del"]) not in names, "a deleted product must stay hidden"
+    assert str(scenario["bad_list"]) not in names, "an inactive listing must stay hidden"
+    assert str(scenario["draft"]) not in names, "a draft listing must stay hidden"
+    assert body["totalProducts"] == 3
 
 
-def test_public_category_pagination_total_excludes_ineligible(scenario, client):
+def test_public_category_pagination_total_counts_the_published_products(scenario, client):
     resp = client.get(f"/api/seller-catalog/{scenario['slug']}/category/{scenario['cat_slug']}")
     assert resp.status_code == 200, resp.text[:300]
     body = resp.json()
-    assert body["pagination"]["total"] == 1
+    published = {str(scenario[k]) for k in ("ok", "bad_seo", "bad_active")}
+    assert body["pagination"]["total"] == 3
     assert body["pagination"]["hasMore"] is False
-    assert [p["productId"] for p in body["products"]] == [str(scenario["ok"])]
+    assert {p["productId"] for p in body["products"]} == published
 
 
 def test_unpublishable_seller_is_not_public(app_module, client):
@@ -179,7 +204,8 @@ def test_unpublishable_seller_is_not_public(app_module, client):
         client.portal.call(cleanup)
 
 
-def test_suspended_seller_is_not_public(app_module, client):
+def test_suspended_seller_storefront_is_not_public(app_module, client):
+    """A governance block is conditions 12-14, so the storefront is not public."""
     sid = ObjectId()
     slug = f"susp-{str(sid)[-10:]}"
     pid, lid = ObjectId(), ObjectId()
@@ -205,7 +231,8 @@ def _run_seed(fn):
 
 def _rem_docs(slug, seller_fields):
     sid, pid, cat = ObjectId(), ObjectId(), ObjectId()
-    user = {"_id": sid, "roles": "seller", "accountStatus": "active", "isSeller": True,
+    user = {"_id": sid, "roles": ["seller"], "accountStatus": "active", "isActive": True, "isSeller": True,
+            "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True,
             "sellerSlug": slug, "profile": {"city": "pune", "businessName": slug},
             **seller_fields}
     docs = {
@@ -215,7 +242,7 @@ def _rem_docs(slug, seller_fields):
                       "categoryId": cat, "seoCategoryVersion": 1,
                       "family": "Item", "variant": "V",
                       "active": True, "isActive": True, "status": "active",
-                      "seoValidationStatus": "APPROVED", "description": "d", "unit": "pcs"}],
+                      "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "description": "d", "unit": "pcs"}],
         "sellerListings": [{"_id": ObjectId(), "productId": pid, "sellerId": sid,
                             "status": "active", "isActive": True,
                             "pricingTiers": [{"minQty": 1, "pricePerUnit": 10}]}],
@@ -238,7 +265,8 @@ def test_seller_catalog_fallback_cannot_expose_unverified_seller(client):
 
 def test_seller_catalog_by_slug_is_read_only(client):
     slug = "readonly-shop-" + uuid.uuid4().hex[:8]
-    sid, user, docs = _rem_docs(slug, {"sellerStatus": "active", "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}})
+    sid, user, docs = _rem_docs(slug, {"status": "active", "sellerStatus": "active",
+                                     "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}})
     insert, cleanup = _seed(client, docs)
     _run_seed(insert)
     try:

@@ -1,17 +1,18 @@
 """
 Seller publication gate closure (disposable MongoDB only).
 
-Phase 3.1 verification pass. Two focused groups:
+Phase 3.1 verification pass, restated for the fourteen-condition public seller
+eligibility rule. Two focused groups:
 
 1. City-SEO consumer: the product SEO route (`GET /api/products/{slug}/seo`,
    server.py `get_product_seo_data`) aggregates sellers with
-   `sellerData.sellerStatus $in PUBLISHABLE_SELLER_STATUSES` plus
-   `publishable_seller_match`. Each sellerStatus case is seeded and the public
+   `publishable_seller_match`. Each sellerStatus case is seeded - with a seller
+   that satisfies every OTHER eligibility condition - and the public
    `sellerCount` / `listingCount` output is checked over HTTP. The Mongo
    aggregation is also evaluated directly so Python and Mongo agree.
 2. Become-seller route: `POST /api/users/become-seller` is exercised through the
    real HTTP route with `require_auth` overridden to a stored user. The stored
-   seller must have sellerStatus == "pending" and must not be publishable.
+   seller must have sellerStatus == "pending" and must not be publicly eligible.
 
 Runs only against PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME. Skips when unset.
 Each module drops only its own isolated database.
@@ -40,12 +41,14 @@ pytestmark = pytest.mark.skipif(
     reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
 )
 
-GST_OK = {"verified": True, "status": "verified"}
+GST_NUMBER = "27AAPFU0939F1ZV"
+GST_OK = {"verified": True, "number": GST_NUMBER, "status": "verified"}
 
-# sellerStatus values the consumer must treat as publishable (exact allowlist).
+# sellerStatus values the old consumer allowlisted. sellerStatus is governance, not
+# public visibility, so every one of these now publishes (the fourteen public
+# conditions decide, and sellerStatus is not one of them).
 PUBLISHABLE = {"active", "approved"}
-# Every other value must fail closed: missing, null, pending, suspended, banned,
-# rejected, blocked, and unknown/garbage strings.
+# Retained as the fixture set: these values must all be admitted publicly now.
 FAIL_CLOSED = [
     ("missing", "__missing__"),
     ("null", None),
@@ -115,14 +118,28 @@ def _fastapi(app_module):
 # ---------------------------------------------------------------- consumer
 
 
-def _seller_doc(tag, label, seller_status):
+def _seller_doc(tag, label, seller_status, gst="__default__", **overrides):
+    """A seller that satisfies the fourteen public conditions except sellerStatus.
+
+    ``sellerStatus`` is the variable under test, so it is set separately; every
+    other field is the eligible baseline, so a change in ``sellerCount`` can only
+    come from the field the test is about. ``overrides`` breaks exactly one of the
+    other conditions at a time.
+    """
     doc = {
         "_id": ObjectId(), "tag": tag, "roles": ["seller"], "isSeller": True,
-        "accountStatus": "active", "isActive": True, "gst": dict(GST_OK),
+        "status": "active", "accountStatus": "active", "isActive": True,
+        "canLogin": True, "deletedAt": None, "profileComplete": True,
+        "isEmailVerified": True,
         "profile": {"city": "pune", "businessName": f"Co {label}"},
     }
+    if gst == "__default__":
+        doc["gst"] = dict(GST_OK)
+    elif gst is not None:
+        doc["gst"] = dict(gst)
     if seller_status != "__missing__":
         doc["sellerStatus"] = seller_status
+    doc.update(overrides)
     return doc
 
 
@@ -136,7 +153,7 @@ def _seed_product(tag, sellers):
         "category": {"_id": cat, "tag": tag, "name": "Gate Cat", "seoVersion": 1},
         "product": {
             "_id": pid, "tag": tag, "name": "Gate Widget", "slug": slug, "isActive": True,
-            "seoValidationStatus": "APPROVED", "categoryId": cat, "seoCategoryVersion": 1,
+            "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "categoryId": cat, "seoCategoryVersion": 1,
         },
         "listings": [
             {"_id": ObjectId(), "tag": tag, "productId": pid, "sellerId": s["_id"],
@@ -164,17 +181,16 @@ async def _cleanup_tag(db, tag):
 
 
 def _mongo_publishable_ids(db, seller_ids):
-    """Evaluate the same consumer predicate the route uses, directly in Mongo."""
+    """Evaluate the same consumer predicate the route uses, directly in Mongo.
+
+    The public seller predicate is the fourteen-condition eligibility rule; no
+    ``sellerStatus`` governance field takes part.
+    """
     async def go():
         rows = await db.users.aggregate([
             {"$match": {"_id": {"$in": seller_ids}}},
             {"$project": {"_id": 0, "seller": "$$ROOT"}},
-            {"$match": {
-                "seller.accountStatus": {"$ne": "deleted"},
-                "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$in": list(pe.PUBLISHABLE_SELLER_STATUSES)},
-                **pe.publishable_seller_match("seller"),
-            }},
+            {"$match": pe.publishable_seller_match("seller")},
             {"$project": {"id": "$seller._id"}},
         ]).to_list(None)
         return {r["id"] for r in rows}
@@ -190,10 +206,11 @@ def consumer_seed(app_module, shared_client):
     made = []
     db_name = app_module.DB_NAME
 
-    def make(status_values):
+    def make(status_values, gst="__default__", **overrides):
         tag = "gate-" + uuid.uuid4().hex[:8]
         sellers = [
-            _seller_doc(tag, f"s{i}", status) for i, (_, status) in enumerate(status_values)
+            _seller_doc(tag, f"s{i}", status, gst=gst, **overrides)
+            for i, (_, status) in enumerate(status_values)
         ]
         seed = _seed_product(tag, sellers)
 
@@ -228,24 +245,78 @@ def _seo_payload(client, slug):
 
 
 @pytest.mark.parametrize("label,status", [(l, s) for l, s in FAIL_CLOSED])
-def test_consumer_fails_closed_for_non_publishable_status(consumer_seed, shared_client, label, status):
+def test_consumer_admits_every_seller_status(consumer_seed, shared_client, label, status):
+    """sellerStatus is governance: none of these values hides a published product."""
     seed = consumer_seed([(label, status)])
-    # A product with no eligible seller must not expose SEO metadata (404), per the route.
-    resp = shared_client.get(f"/api/products/{seed['slug']}/seo")
-    assert resp.status_code == 404, f"{label}: expected fail-closed 404, got {resp.status_code}"
+    data = _seo_payload(shared_client, seed["slug"])
+    assert data["sellerCount"] == 1, label
+    assert data["listingCount"] == 1, label
 
 
 @pytest.mark.parametrize("status", sorted(PUBLISHABLE))
-def test_consumer_admits_only_publishable_status(consumer_seed, shared_client, status):
+def test_consumer_admits_the_traditional_publishable_statuses(consumer_seed, shared_client, status):
     seed = consumer_seed([("publishable", status)])
     data = _seo_payload(shared_client, seed["slug"])
     assert data["sellerCount"] == 1, status
     assert data["listingCount"] == 1, status
 
 
-def test_consumer_mixed_sellers_publishable_set_is_exact(app_module, consumer_seed, shared_client):
-    """Hard check: the allowlist consumer admits exactly the two intended sellers out of
-    the mixed set, evaluated by Mongo on the seeded seller documents."""
+@pytest.mark.parametrize("gst", [
+    {"status": "pending", "verified": False},
+    {"status": "verified"},                     # legacy text only: never authorizes
+    {"verified": True, "status": "verified"},   # no GST number recorded
+    {"verified": True, "number": "", "status": "verified"},
+    {"verified": True, "number": GST_NUMBER},   # no verified GST status
+    {"verified": True, "number": GST_NUMBER, "status": "enabled"},
+    {},                                         # no GST at all
+    None,
+], ids=["unverified", "status-only", "no-number", "blank-number", "no-status",
+        "wrong-status", "empty", "absent"])
+def test_consumer_fails_closed_without_verified_gst(consumer_seed, shared_client, gst):
+    """Conditions 2, 3 and 4 each fail closed, and a seller alone cannot publish."""
+    seed = consumer_seed([("gst_gate", "active")], gst=gst)
+    resp = shared_client.get(f"/api/products/{seed['slug']}/seo")
+    assert resp.status_code == 404, f"expected fail-closed 404, got {resp.status_code}"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"status": "inactive"},                              # 5 status
+    {"accountStatus": "inactive"},                        # 6 accountStatus
+    {"isActive": False},                                   # 7 isActive
+    {"deletedAt": "2024-01-01T00:00:00Z"},                # 8 deleted
+    {"isBanned": True},                                    # 9 banned
+    {"isSuspended": True},                                 # 9 suspended
+    {"status": "banned"},                                 # 9 banned
+    {"status": "suspended"},                              # 9 suspended
+    {"roles": []},                                         # 1 role
+    {"roles": ["buyer"]},                                 # 1 role
+], ids=["status-inactive", "account-inactive", "isActive", "deleted",
+        "banned", "suspended", "status-banned", "status-suspended",
+        "no-roles", "wrong-role"])
+def test_consumer_fails_closed_when_any_public_condition_fails(
+        consumer_seed, shared_client, overrides):
+    """Each public condition is consumed by the public aggregation.
+
+    The product here has one active listing from one seller who fails exactly one
+    condition, so the SEO consumer must report no public seller and 404.
+    """
+    seed = consumer_seed([("one_gate", "active")], **overrides)
+    resp = shared_client.get(f"/api/products/{seed['slug']}/seo")
+    assert resp.status_code == 404, f"expected fail-closed 404, got {resp.status_code}"
+
+
+def test_consumer_admits_a_seller_whose_sellerstatus_is_missing(
+        consumer_seed, shared_client):
+    """Conditions do not include sellerStatus; a legacy record without it publishes."""
+    seed = consumer_seed([("no_sellerstatus", "__missing__")])
+    data = _seo_payload(shared_client, seed["slug"])
+    assert data["sellerCount"] == 1
+    assert data["listingCount"] == 1
+
+
+def test_consumer_mixed_sellers_admits_the_whole_gst_verified_set(app_module, consumer_seed, shared_client):
+    """Hard check: the consumer admits every GST-verified seller out of the mixed set,
+    evaluated by Mongo on the seeded seller documents."""
     from motor.motor_asyncio import AsyncIOMotorClient
 
     cases = [("ok_active", "active"), ("ok_approved", "approved")] + [
@@ -263,9 +334,13 @@ def test_consumer_mixed_sellers_publishable_set_is_exact(app_module, consumer_se
             c.close()
 
     got = shared_client.portal.call(go)
-    assert len(got) == 2, f"expected exactly 2 publishable sellers, got {len(got)}"
-    admitted = {s["_id"]: s["sellerStatus"] for s in seed["users"] if s["_id"] in got}
-    assert set(admitted.values()) == PUBLISHABLE
+    assert len(got) == len(seed["users"]), (
+        f"expected all {len(seed['users'])} GST-verified sellers, got {len(got)}"
+    )
+    # The "missing" fixture omits the field entirely, hence the sentinel.
+    admitted = {s["_id"]: s.get("sellerStatus", "__missing__")
+                for s in seed["users"] if s["_id"] in got}
+    assert set(admitted.values()) == {status for _, status in cases}
 
 
 def test_public_seller_count_matches_publishable_sellers(consumer_seed, shared_client):
@@ -274,8 +349,8 @@ def test_public_seller_count_matches_publishable_sellers(consumer_seed, shared_c
     ]
     seed = consumer_seed(cases)
     data = _seo_payload(shared_client, seed["slug"])
-    assert data["sellerCount"] == 2
-    assert data["listingCount"] == 2
+    assert data["sellerCount"] == len(cases)
+    assert data["listingCount"] == len(cases)
 
 
 def test_mongo_aggregation_agrees_with_python_predicate(app_module, shared_client):
@@ -285,7 +360,7 @@ def test_mongo_aggregation_agrees_with_python_predicate(app_module, shared_clien
     tag = "gate-parity-" + uuid.uuid4().hex[:8]
     cases = [("publishable_" + s, s) for s in sorted(PUBLISHABLE)] + list(FAIL_CLOSED)
     sellers = [_seller_doc(tag, label, status) for label, status in cases]
-    expected = {s["_id"]: pe.seller_is_publishable(s) for s in sellers}
+    expected = {s["_id"]: pe.seller_is_publicly_visible(s) for s in sellers}
     db_name = app_module.DB_NAME
 
     async def go():
@@ -303,8 +378,8 @@ def test_mongo_aggregation_agrees_with_python_predicate(app_module, shared_clien
     got = shared_client.portal.call(go)
     for sid, py in expected.items():
         assert (sid in got) is py, f"python/mongo disagree for seller {sid}: python={py}"
-    # Positive set is exactly the intended publishable statuses.
-    assert {s["_id"] for s in sellers if s.get("sellerStatus") in PUBLISHABLE} == got
+    # Positive set is the whole GST-verified fixture, whatever its sellerStatus.
+    assert {s["_id"] for s in sellers} == got
 
 
 # ---------------------------------------------------------------- become-seller
@@ -376,5 +451,9 @@ def test_become_seller_route_creates_pending_non_publishable_seller(app_module, 
     assert stored["isSeller"] is True
     assert stored["sellerStatus"] == "pending"
     assert stored["gst"]["verified"] is False
+    # ... and it is not publicly eligible either: unverified GST is one of the
+    # fourteen conditions this route never satisfies.
+    assert user_id not in publishable
     assert pe.seller_is_publishable(stored) is False
+    assert pe.seller_is_publicly_visible(stored) is False
     assert publishable == set(), "a freshly created pending seller must not be publishable in Mongo"

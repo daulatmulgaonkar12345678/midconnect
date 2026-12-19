@@ -10,8 +10,7 @@ Endpoints:
 """
 
 from fastapi import APIRouter, HTTPException, Query
-from services.publication_eligibility import product_visibility_stage, seller_is_publishable
-from services.seo_category_events import category_version_lookup_stages
+from services.publication_eligibility import product_visibility_stage, seller_is_publicly_visible
 from typing import Optional, List, Dict, Any
 from bson import ObjectId
 from datetime import datetime, timezone
@@ -26,9 +25,13 @@ router = APIRouter(prefix="/seller-catalog", tags=["Seller Catalog"])
 def _public_listing_stages(seller_id) -> List[Dict[str, Any]]:
     """Aggregation stages yielding only publicly eligible listings of one seller.
 
-    Listing must be active (status and isActive), its joined product must pass the
-    centralized product visibility policy (SEO APPROVED, not deleted/deactivated).
-    The seller itself is gated at route level via seller_is_publishable.
+    Listing must be active (status == "active" and isActive is True) and its joined
+    product record must exist and not be soft-deleted (isDeleted not true,
+    deletedAt null) - enforced by the shared ``product_visibility_stage``. The
+    canonical listing predicate is status + isActive; the product's own isActive
+    and its SEO fields do not restrict public visibility. The seller itself is
+    gated at route level via ``seller_is_publicly_visible``, i.e. all nine public
+    seller conditions, not GST alone.
     """
     return [
         {"$match": {"sellerId": seller_id, "status": "active", "isActive": True}},
@@ -40,7 +43,6 @@ def _public_listing_stages(seller_id) -> List[Dict[str, Any]]:
         }},
         {"$unwind": "$product"},
         product_visibility_stage("product"),
-        *category_version_lookup_stages("product"),
     ]
 
 
@@ -77,80 +79,108 @@ def _slugify(text: str) -> str:
     return s.strip("-")
 
 
-async def get_seller_by_slug(db, slug: str) -> Optional[Dict]:
+async def _resolve_public_seller(db, slug: str) -> Optional[Dict]:
     """
-    Get seller by slug.
-    Falls back to legacy sellers collection, then ObjectId lookup if slug not found.
-    Also matches slugified companyName / sellerName for sellers with missing sellerSlug,
-    and returns inactive sellers if they have active listings.
+    Resolve a PUBLIC seller storefront. ``users`` is the only public source.
+
+    A record that exists only in the legacy ``sellers`` collection never
+    qualifies: with no ``users`` document there is no GST verification proof, so
+    ``seller_is_publicly_visible`` must fail closed. Legacy data is merged in
+    afterwards by ``_enrich_with_legacy_profile`` as supplementary display
+    information only.
+
+    Nothing here depends on the seller having listings. A publicly eligible
+    seller with zero listings is still discoverable: eligibility is decided by
+    ``seller_is_publicly_visible`` (the nine public conditions) and by
+    nothing else. The listing join that used to narrow the name scan was removed
+    because it hid eligible sellers with an empty catalogue.
+
+    ``roles`` is absent from every lookup: seller role is one of the public
+    eligibility conditions, evaluated centrally, so it must not also be applied
+    here as an ad-hoc resolution filter.
     """
-    # First try by slug in users collection (active)
-    seller = await db.users.find_one({
-        "sellerSlug": slug,
-        "roles": "seller",
-        "accountStatus": "active"
-    })
-    
+    # First try by slug in users collection.
+    seller = await db.users.find_one({"sellerSlug": slug})
+
     if seller:
         return seller
-    
-    # Fallback: try legacy sellers collection
-    seller = await db.sellers.find_one({
-        "sellerSlug": slug
-    })
-    
-    if seller:
-        # Read-only: legacy record returned as stored; the route-level
-        # seller_is_publishable() gate fails closed when GST cannot be proven.
-        return seller
-    
+
     # Fallback: try by ObjectId in users
     try:
-        seller = await db.users.find_one({
-            "_id": ObjectId(slug),
-            "roles": "seller",
-            "accountStatus": "active"
-        })
-        if seller:
-            return seller
-    except Exception:
-        pass
-    
-    # Fallback: try by ObjectId in legacy sellers
-    try:
-        seller = await db.sellers.find_one({
-            "_id": ObjectId(slug)
-        })
+        seller = await db.users.find_one({"_id": ObjectId(slug)})
         if seller:
             return seller
     except Exception:
         pass
 
-    # Fallback: match slugified name fields on ANY user that has a seller role
-    # (relaxed accountStatus) - the catalog is only shown if they have active listings,
-    # so inactive profiles with legitimate products still render their catalog.
+    # Fallback: match slugified name fields. No listing join: an eligible seller
+    # with no products is still discoverable. The scan is bounded by the
+    # projection (name fields + slug only) and evaluated lazily as it goes.
     name_fields = ["companyName", "sellerName", "displayName", "name", "fullName"]
-    cursor = db.users.find(
-        {"roles": "seller"},
-        {f: 1 for f in name_fields + ["sellerSlug", "accountStatus"]}
-    )
-    async for candidate in cursor:
+    projection = {field: 1 for field in name_fields + ["sellerSlug"]}
+    async for candidate in db.users.find({}, projection):
         for field in name_fields:
             value = candidate.get(field)
             if value and _slugify(value) == slug:
-                # Check this seller has at least one active listing before serving
-                has_listing = await db.sellerListings.find_one(
-                    {"sellerId": candidate["_id"], "status": "active"},
-                    {"_id": 1}
-                )
-                if not has_listing:
-                    continue
                 # Public GET is read-only: no slug or accountStatus write here.
-                # The route-level seller_is_publishable() gate decides exposure.
+                # The route-level seller_is_publicly_visible() gate decides exposure.
                 full = await db.users.find_one({"_id": candidate["_id"]})
                 if full:
                     return full
     return None
+
+
+# Display fields a legacy ``sellers`` record may contribute. Eligibility fields
+# (``gst``, ``roles``, account/governance state) are deliberately absent.
+_LEGACY_PROFILE_FIELDS = (
+    "businessName",
+    "logo",
+    "sellerBannerImage",
+    "address",
+    "phone",
+    "enterpriseEstablishmentYear",
+    "platformRegistrationYear",
+)
+
+
+async def _enrich_with_legacy_profile(db, seller: Dict) -> Dict:
+    """Fill *missing* display fields from the legacy ``sellers`` collection.
+
+    Supplementary information only. A legacy record can never create or upgrade
+    public visibility: ``gst``, ``roles`` and every governance field stay exactly
+    as the ``users`` document has them, and a value already present is never
+    overwritten. The merge is in memory - a public GET never writes a document.
+    """
+    legacy = None
+    if seller.get("sellerSlug"):
+        legacy = await db.sellers.find_one({"sellerSlug": seller["sellerSlug"]})
+    if legacy is None:
+        legacy = await db.sellers.find_one({"_id": seller["_id"]})
+    if not legacy:
+        return seller
+
+    merged = dict(seller)
+    profile = dict(seller.get("profile") or {})
+    for field in _LEGACY_PROFILE_FIELDS:
+        if not profile.get(field) and legacy.get(field):
+            profile[field] = legacy[field]
+        if not merged.get(field) and legacy.get(field):
+            merged[field] = legacy[field]
+    merged["profile"] = profile
+    return merged
+
+
+async def get_seller_by_slug(db, slug: str) -> Optional[Dict]:
+    """Resolve a public seller storefront from ``users`` only.
+
+    Visibility is decided by ``seller_is_publicly_visible`` (all nine public
+    seller conditions); legacy display data is merged in afterwards and never
+    affects eligibility.
+    """
+    seller = await _resolve_public_seller(db, slug)
+    if not seller:
+        return None
+    return await _enrich_with_legacy_profile(db, seller)
 
 
 async def calculate_seller_rating(db, seller_id: ObjectId) -> Dict:
@@ -349,7 +379,7 @@ def init_seller_catalog_routes(app_db):
         
         seller_id = seller["_id"]
         
-        if not seller_is_publishable(seller):
+        if not seller_is_publicly_visible(seller):
             raise HTTPException(status_code=404, detail="Seller not found")
         
         # Get seller rating
@@ -429,7 +459,7 @@ def init_seller_catalog_routes(app_db):
         
         seller_id = seller["_id"]
         
-        if not seller_is_publishable(seller):
+        if not seller_is_publicly_visible(seller):
             raise HTTPException(status_code=404, detail="Seller not found")
         
         # Get category
@@ -514,15 +544,11 @@ def init_seller_catalog_routes(app_db):
         Redirects to slug-based URL for SEO.
         """
         try:
-            seller = await db.users.find_one({
-                "_id": ObjectId(seller_id),
-                "roles": "seller",
-                "accountStatus": "active"
-            })
+            seller = await db.users.find_one({"_id": ObjectId(seller_id)})
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid seller ID")
         
-        if not seller or not seller_is_publishable(seller):
+        if not seller or not seller_is_publicly_visible(seller):
             raise HTTPException(status_code=404, detail="Seller not found")
         
         seller_slug = seller.get("sellerSlug")

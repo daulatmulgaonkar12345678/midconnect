@@ -3,8 +3,9 @@ Direct-access publication audit: /api/reviews/seller-listing/{id}/details (dispo
 
 The listing-details route serves a product and seller profile by listing id. It must apply
 the same central publication policy as list/search: a non-approved product, a deleted or
-inactive product, an inactive listing, or a seller whose GST is not verified / is suspended
-must all return the same 404 as a missing listing. A publicly visible listing returns 200.
+inactive product, an inactive listing, a seller whose GST is not verified / is suspended,
+and an APPROVED product whose approval does not fingerprint the stored SEO text must all
+return the same 404 as a missing listing. A publicly visible listing returns 200.
 
 Runs the real FastAPI app against PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME.
 """
@@ -49,13 +50,31 @@ def shared_client(app_module):
         yield client
 
 
+# SEO bookkeeping fields. The approval binding (seoValidatedContentVersion ==
+# seoContentVersion) is still produced and still recorded by the SEO worker, but under
+# the approved public policy it no longer decides visibility. The cases below keep the
+# three shapes so the fixture still covers them.
+BOUND = dict(seo_content_version="cv1", seo_validated_content_version="cv1")
+UNBOUND = dict(seo_content_version=None, seo_validated_content_version=None)
+OUTDATED = dict(seo_content_version="cv2", seo_validated_content_version="cv1")
+
 CASES = {
-    "visible":        dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=True,  seller_status="active",    expect=200),
-    "unapproved":     dict(product_status="PENDING",  product_active=True,  listing_status="active",   gst_verified=True,  seller_status="active",    expect=404),
-    "deactivated":    dict(product_status="APPROVED", product_active=False, listing_status="active",   gst_verified=True,  seller_status="active",    expect=404),
-    "inactive_list":  dict(product_status="APPROVED", product_active=True,  listing_status="inactive", gst_verified=True,  seller_status="active",    expect=404),
-    "gst_revoked":    dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=False, seller_status="active",    expect=404),
-    "suspended":      dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=True,  seller_status="suspended", expect=404),
+    "visible":        dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=True,  seller_status="active",    binding=BOUND,    expect=200),
+    # SEO status is retired from public visibility.
+    "unapproved":     dict(product_status="PENDING",  product_active=True,  listing_status="active",   gst_verified=True,  seller_status="active",    binding=BOUND,    expect=200),
+    # Product lifecycle is retired.
+    "deactivated":    dict(product_status="APPROVED", product_active=False, listing_status="active",   gst_verified=True,  seller_status="active",    binding=BOUND,    expect=200),
+    # Condition 2 still applies.
+    "inactive_list":  dict(product_status="APPROVED", product_active=True,  listing_status="inactive", gst_verified=True,  seller_status="active",    binding=BOUND,    expect=404),
+    # Condition 1 still applies.
+    "gst_revoked":    dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=False, seller_status="active",    binding=BOUND,    expect=404),
+    # A governance block is conditions 12-14 of the public rule.
+    "suspended":      dict(product_status="APPROVED", product_active=True,  listing_status="active",   gst_verified=True,  seller_status="suspended", binding=BOUND,    expect=404),
+    # The SEO approval binding is retired.
+    "approval_unbound":  dict(product_status="APPROVED", product_active=True, listing_status="active", gst_verified=True, seller_status="active", binding=UNBOUND,  expect=200),
+    "approval_outdated": dict(product_status="APPROVED", product_active=True, listing_status="active", gst_verified=True, seller_status="active", binding=OUTDATED, expect=200),
+    # Missing isActive on the listing fails condition 2.
+    "listing_isActive_absent": dict(product_status="APPROVED", product_active=True, listing_status="active", gst_verified=True, seller_status="active", binding=BOUND, expect=404, listing_is_active=None),
 }
 
 
@@ -70,20 +89,26 @@ def test_direct_listing_details_follow_publication_policy(app_module, shared_cli
         "products": [{
             "_id": product_id, "name": "Gloves", "slug": f"gloves-{product_id}",
             "seoValidationStatus": spec["product_status"], "isActive": spec["product_active"],
+            "seoContentVersion": spec["binding"]["seo_content_version"],
+            "seoValidatedContentVersion": spec["binding"]["seo_validated_content_version"],
             "description": "Safety gloves.", "specifications": {},
             "categoryId": category_id, "seoCategoryVersion": 1,
         }],
         "users": [{
             "_id": seller_id, "email": f"s{seller_id}@test.invalid", "roles": ["seller"],
             "profile": {"businessName": "Seller Co", "city": "Pune"},
-            "gst": {"verified": spec["gst_verified"],
+            # Active account: part of the central publication policy, independent of status.
+            "accountStatus": "active", "isActive": True,
+            "gst": {"number": "27AAAAA0000A1Z5", "verified": spec["gst_verified"],
                     "status": "verified" if spec["gst_verified"] else "revoked"},
             "sellerStatus": spec["seller_status"],
             "status": spec["seller_status"],
-        }],
+            "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True}],
         "sellerListings": [{
             "_id": listing_id, "productId": product_id, "sellerId": seller_id,
-            "status": spec["listing_status"], "isActive": spec["listing_status"] == "active",
+            "status": spec["listing_status"],
+            "isActive": (spec["listing_status"] == "active"
+                         if "listing_is_active" not in spec else spec["listing_is_active"]),
             "pricingTiers": [{"minQty": 1, "pricePerUnit": 100}],
         }],
     }
@@ -114,6 +139,33 @@ def test_direct_listing_details_follow_publication_policy(app_module, shared_cli
         shared_client.portal.call(cleanup)
 
 
+def test_approval_binding_no_longer_decides_public_visibility():
+    """The SEO approval binding is bookkeeping; the product half is its own existence.
+
+    Historically an unbound approval 404'd every public read. Under the approved policy
+    only a missing product record can fail the product half, so all three SEO shapes
+    (bound, unbound, outdated) are visible.
+    """
+    from services import publication_eligibility as pe
+
+    base = {"_id": ObjectId(), "seoValidationStatus": "APPROVED", "isActive": True}
+
+    assert pe.product_failing_gates(base) == []
+    assert pe.product_is_publicly_visible(base) is True
+
+    bound = dict(base, seoContentVersion="cv1", seoValidatedContentVersion="cv1")
+    assert pe.product_failing_gates(bound) == []
+    assert pe.product_is_publicly_visible(bound) is True
+
+    outdated = dict(base, seoContentVersion="cv2", seoValidatedContentVersion="cv1")
+    assert pe.product_failing_gates(outdated) == []
+    assert pe.product_is_publicly_visible(outdated) is True
+
+    # The only product-half failure left is a missing record.
+    assert pe.product_failing_gates(None) == [("productIdentity", "missing")]
+    assert pe.product_is_publicly_visible(None) is False
+
+
 def test_seo_metadata_requires_a_publishable_listing(app_module, shared_client):
     """An APPROVED product with no eligible listing must not expose SEO metadata
     (robots index, JSON-LD). Same 404 as the product detail route."""
@@ -121,7 +173,7 @@ def test_seo_metadata_requires_a_publishable_listing(app_module, shared_client):
     slug = f"seo-gap-{product_id}"
     doc = {
         "_id": product_id, "name": "Gap Product", "slug": slug,
-        "seoValidationStatus": "APPROVED", "isActive": True,
+        "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "isActive": True,
         "description": "x", "specifications": {},
     }
 

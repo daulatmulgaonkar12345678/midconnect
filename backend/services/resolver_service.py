@@ -22,6 +22,8 @@ from typing import Optional, Dict, Any, List, Tuple
 from bson import ObjectId
 from datetime import datetime, timezone
 
+from services.publication_eligibility import publishable_seller_match
+
 logger = logging.getLogger("resolver_service")
 
 
@@ -253,6 +255,9 @@ class EnterpriseResolver:
         query = {"productId": product_id}
         if status:
             query["status"] = status
+            # Canonical public listing predicate pairs status with isActive.
+            if status == "active":
+                query["isActive"] = True
         
         # Sort mapping
         sort_field = {
@@ -290,26 +295,36 @@ class EnterpriseResolver:
             # Stage 1: Match product
             {"$match": {"_id": product_id}},
             
-            # Stage 2: Lookup active listings
+            # Stage 2: Lookup active listings. Canonical listing predicate:
+            # status == "active" AND isActive == true; condition 1 (seller GST
+            # verified) is enforced by the seller lookup below.
             {"$lookup": {
                 "from": "sellerListings",
                 "let": {"productId": "$_id"},
                 "pipeline": [
                     {"$match": {
                         "$expr": {"$eq": ["$productId", "$$productId"]},
-                        "status": "active"
+                        "status": "active",
+                        "isActive": True
                     }},
                     {"$sort": {"pricingTiers.0.pricePerUnit": 1}},
                     {"$skip": skip},
                     {"$limit": limit},
-                    # Lookup seller data
+                    # Lookup seller data. The full public eligibility rule is applied
+                    # by the shared predicate; the inner join drops sellers with no
+                    # users document.
                     {"$lookup": {
                         "from": "users",
                         "localField": "sellerId",
                         "foreignField": "_id",
-                        "as": "seller"
+                        "as": "seller",
+                        "pipeline": [
+                            {"$match": publishable_seller_match(None)},
+                            {"$project": {"profile.businessName": 1, "profile.city": 1,
+                                          "profile.state": 1, "badgeType": 1, "gst.verified": 1}}
+                        ]
                     }},
-                    {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+                    {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": False}},
                     {"$project": {
                         "_id": 1,
                         "sellerId": 1,
@@ -324,7 +339,7 @@ class EnterpriseResolver:
                         "city": "$seller.profile.city",
                         "state": "$seller.profile.state",
                         "badgeType": {"$ifNull": ["$seller.badgeType", "none"]},
-                        "sellerVerified": {"$ifNull": ["$seller.isVerified", False]}
+                        "sellerVerified": {"$eq": ["$seller.gst.verified", True]}
                     }}
                 ],
                 "as": "listings"
@@ -337,8 +352,22 @@ class EnterpriseResolver:
                 "pipeline": [
                     {"$match": {
                         "$expr": {"$eq": ["$productId", "$$productId"]},
-                        "status": "active"
+                        "status": "active",
+                        "isActive": True
                     }},
+                    # The count equals the listings actually shown, so it applies the
+                    # same public seller eligibility rule.
+                    {"$lookup": {
+                        "from": "users",
+                        "localField": "sellerId",
+                        "foreignField": "_id",
+                        "as": "seller",
+                        "pipeline": [
+                            {"$match": publishable_seller_match(None)},
+                            {"$project": {"_id": 1}}
+                        ]
+                    }},
+                    {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": False}},
                     {"$count": "total"}
                 ],
                 "as": "totalCount"

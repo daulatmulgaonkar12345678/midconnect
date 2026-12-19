@@ -13,7 +13,7 @@ USES denormalized searchableAttributes.
 SUPPORTS enterprise ranking with configurable weights.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Optional, Dict, Any, List, Literal
 from datetime import datetime, timezone
@@ -22,7 +22,7 @@ import logging
 
 from services.ranking_service import enterprise_ranker
 from config.ranking_config import ranking_config
-from services.publication_eligibility import GST_VERIFIED, seller_gst_is_verified
+from services.publication_eligibility import publishable_seller_match, seller_gst_is_verified
 
 logger = logging.getLogger("enterprise_products")
 
@@ -52,9 +52,94 @@ class FilterRequest(BaseModel):
     debug: bool = Field(default=False, description="Include ranking breakdown in response")
 
 
-def create_enterprise_product_router(db):
-    """Create enterprise product router with optimized endpoints."""
+def create_enterprise_product_router(db, require_admin=None):
+    """Create enterprise product router with optimized endpoints.
+
+    `require_admin` is injected rather than imported: the real dependency lives in
+    ``server.py``, which imports this module, so importing it here would be
+    circular. Production always passes it (``server.py``), which makes the two
+    ranking *write* routes admin-only.
+
+    It is deliberately NOT applied at router level (``APIRouter(dependencies=...)``):
+    every product-discovery endpoint under this router must stay public, and a
+    router-level dependency would make all of them require an admin token.
+    Only ``POST /ranking/config`` and ``POST /ranking/reset`` declare it, because
+    they mutate ranking weights that reorder every buyer's search results.
+
+    When it is None (tests construct the router directly) the parameter defaults
+    to no dependency, so the route table keeps its historical shape for
+    discovery. Production wiring is pinned by
+    ``tests/regression/test_ranking_config_authorization_db.py``.
+    """
     router = APIRouter(prefix="/products", tags=["Enterprise Products"])
+
+    # Evaluated once at construction: a Depends object when an auth callable was
+    # supplied, otherwise None (plain optional parameter, no dependency).
+    _admin_dep = Depends(require_admin) if require_admin is not None else None
+
+    async def _eligible_seller_ids(product_ids) -> List[Any]:
+        """Publicly eligible sellers publishing these products.
+
+        Two bounded queries per request (no per-listing work): the sellers that
+        actually publish these products with an active listing, then the subset
+        that passes the full central public seller eligibility rule. Used by the
+        facets/filter surfaces, which read sellerListings with `find` and so
+        cannot express a join inline.
+
+        The seller half is ``publishable_seller_match(None)`` - the MongoDB twin
+        of ``seller_is_publicly_visible`` - not a hand-written GST clause. Those
+        documents are ``users`` records, hence the root-level (``field=None``)
+        form: a sub-document prefix would address keys that do not exist and
+        match nothing.
+        """
+        if not isinstance(product_ids, (list, tuple)):
+            product_ids = [product_ids]
+        seller_ids = await db.sellerListings.distinct(
+            "sellerId",
+            {"productId": {"$in": list(product_ids)}, "status": "active", "isActive": True},
+        )
+        if not seller_ids:
+            return []
+        allowed = await db.users.find(
+            {"_id": {"$in": seller_ids}, **publishable_seller_match(None)}, {"_id": 1}
+        ).to_list(None)
+        return [doc["_id"] for doc in allowed]
+
+    async def _resolve_visible_product(decoded_id: str):
+        """Resolve a slug/id and enforce the public visibility gate.
+
+        Shared by every public sub-resource of a product so facets, filter and
+        the detail endpoint cannot disagree about whether a product is public.
+        The conditions are the approved three: the product record exists and is
+        not deleted; a listing with ``status == "active"`` and ``isActive is
+        True``; and that listing's seller passes the nine-condition public
+        seller eligibility rule (``seller_visibility_gates``). SEO, category,
+        subscription and product-lifecycle flags are never consulted here.
+
+        Returns the full product document, or raises 404 before the caller reads
+        facets or runs fallback logic.
+        """
+        from services.slug_resolver_service import create_slug_resolver
+        from services.publication_eligibility import (
+            product_is_publicly_visible,
+            publicly_listed_product_ids,
+        )
+
+        slug_resolver = create_slug_resolver(db)
+        product, _, _, _ = await slug_resolver.resolve_slug(decoded_id)
+        if not product or product.get("_id") is None:
+            raise HTTPException(status_code=404, detail="Product not found")
+
+        # The resolver may return a partial projection; evaluate the policy on the
+        # canonical full document only.
+        full_product = await db.products.find_one({"_id": product["_id"]})
+        if not full_product:
+            raise HTTPException(status_code=404, detail="Product not found")
+        if not product_is_publicly_visible(full_product):
+            raise HTTPException(status_code=404, detail="Product not found")
+        if full_product["_id"] not in await publicly_listed_product_ids(db, [full_product["_id"]]):
+            raise HTTPException(status_code=404, detail="Product not found")
+        return full_product
     
     def serialize_doc(doc):
         """Recursively serialize MongoDB documents."""
@@ -103,14 +188,21 @@ def create_enterprise_product_router(db):
         slug_resolver = create_slug_resolver(db)
         product, needs_redirect, canonical_slug, _ = await slug_resolver.resolve_slug(decoded_id)
         
-        if not product:
+        if not product or product.get("_id") is None:
             raise HTTPException(status_code=404, detail="Product not found")
-        
-        # Fetch full product document if we only have partial data
-        if "_id" in product and "categoryId" not in product:
-            full_product = await db.products.find_one({"_id": product["_id"]})
-            if full_product:
-                product = full_product
+
+        # The resolver may return a partial projection that lacks the publication
+        # fields, so always load the canonical full document by _id before deciding
+        # visibility. Missing document -> 404; policy is evaluated on the full doc only.
+        from services.publication_eligibility import product_is_publicly_visible, publicly_listed_product_ids
+        full_product = await db.products.find_one({"_id": product["_id"]})
+        if not full_product:
+            raise HTTPException(status_code=404, detail="Product not found")
+        product = full_product
+        if not product_is_publicly_visible(product):
+            raise HTTPException(status_code=404, detail="Product not found")
+        if product["_id"] not in await publicly_listed_product_ids(db, [product["_id"]]):
+            raise HTTPException(status_code=404, detail="Product not found")
         
         product_oid = product["_id"]
         
@@ -130,59 +222,38 @@ def create_enterprise_product_router(db):
         skip = (page - 1) * limit
         
         # Phase 1: Get summary statistics.
-        # F1: uniqueSellers is the DISTINCT ELIGIBLE seller count — the
-        # approved Phase 1 seller rules (inner join on users; excludes deleted
-        # / deactivated / suspended / banned accounts) are applied so the
-        # displayed supplier count matches the product SEO payload and the
-        # seller-stats service. totalCount stays the raw active-listing count.
+        # F1: uniqueSellers is the DISTINCT ELIGIBLE seller count under the
+        # approved public visibility policy, so the displayed supplier count
+        # matches the product SEO payload and the seller-stats service. The
+        # seller half is the shared ``publishable_seller_match`` (all nine
+        # conditions) rather than a GST-only clause, so this facet and the Python
+        # predicate cannot disagree.
+        # totalCount stays the raw active-listing count.
         summary_pipeline = [
-            {"$match": {"productId": product_oid, "status": "active"}},
+            {"$match": {"productId": product_oid, "status": "active", "isActive": True}},
             {"$lookup": {
                 "from": "users",
                 "localField": "sellerId",
                 "foreignField": "_id",
                 "as": "seller"
             }},
-            {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+            # Inner join + shared policy: only publishable listings reach any count.
+            {"$unwind": "$seller"},
+            {"$match": publishable_seller_match("seller")},
             {"$addFields": {
-                # Central policy: GST verified AND not suspended/banned (fail closed).
-                "sellerEligible": {"$and": [
-                    {"$ne": [{"$ifNull": ["$seller", None]}, None]},
-                    {"$ne": ["$seller.accountStatus", "deleted"]},
-                    {"$ne": ["$seller.isActive", False]},
-                    {"$not": {"$in": [
-                        {"$ifNull": ["$seller.sellerStatus", None]},
-                        ["suspended", "banned"]
-                    ]}},
-                    {"$or": [
-                        {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
-                        {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, GST_VERIFIED]},
-                    ]},
-                    {"$not": {"$in": [{"$ifNull": ["$seller.status", None]}, ["suspended", "banned"]]}},
-                    {"$ne": [{"$ifNull": ["$seller.isBanned", False]}, True]},
-                    {"$ne": [{"$ifNull": ["$seller.isSuspended", False]}, True]},
-                ]},
-                "sellerVerified": {"$and": [
-                    {"$ne": [{"$ifNull": ["$seller", None]}, None]},
-                    {"$or": [
-                        {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
-                        {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, GST_VERIFIED]},
-                    ]},
-                ]},
+                # Every surviving seller already passed gst.verified in the $match
+                # above, so this flag is now implied by the shared policy. Kept as
+                # an explicit projection so the response field keeps its meaning.
+                "sellerVerified": {"$eq": ["$seller.gst.verified", True]},
             }},
             {"$facet": {
-                "totalCount": [{"$count": "count"}],
-                "eligibleListingCount": [
-                    {"$match": {"sellerEligible": True}},
-                    {"$count": "count"},
-                ],
+                "eligibleListingCount": [{"$count": "count"}],
                 "uniqueSellers": [
-                    {"$match": {"sellerEligible": True}},
                     {"$group": {"_id": "$sellerId"}},
                     {"$count": "count"}
                 ],
                 "verifiedSellers": [
-                    {"$match": {"sellerEligible": True, "sellerVerified": True}},
+                    {"$match": {"sellerVerified": True}},
                     {"$group": {"_id": "$sellerId"}},
                     {"$count": "count"}
                 ],
@@ -207,18 +278,21 @@ def create_enterprise_product_router(db):
         # Phase 2: Get paginated listings with seller lookup (only for the page)
         # Dual lookup: first from users collection, then from legacy sellers collection
         listings_pipeline = [
-            {"$match": {"productId": product_oid, "status": "active"}},
-            {"$sort": {"pricingTiers.0.pricePerUnit": 1}},
-            {"$skip": skip},
-            {"$limit": limit},
-            # Primary lookup: users collection (current)
+            {"$match": {"productId": product_oid, "status": "active", "isActive": True}},
+            # Primary lookup: users collection (current). Eligibility is applied to the
+            # joined seller BEFORE sorting/paging so counts and pages only contain
+            # publishable sellers (shared policy: publishable_seller_match).
             {"$lookup": {
                 "from": "users",
                 "localField": "sellerId",
                 "foreignField": "_id",
                 "as": "sellerData"
             }},
-            {"$unwind": {"path": "$sellerData", "preserveNullAndEmptyArrays": True}},
+            {"$unwind": "$sellerData"},
+            {"$match": publishable_seller_match("sellerData")},
+            {"$sort": {"pricingTiers.0.pricePerUnit": 1}},
+            {"$skip": skip},
+            {"$limit": limit},
             # Fallback lookup: legacy sellers collection (if no match in users)
             {"$lookup": {
                 "from": "sellers",
@@ -248,10 +322,7 @@ def create_enterprise_product_router(db):
                         "$legacySellerData.businessName",
                         "Seller"
                     ]},
-                    "gstVerified": {"$or": [
-                        {"$eq": [{"$ifNull": ["$sellerData.gst.verified", False]}, True]},
-                        {"$eq": [{"$ifNull": ["$sellerData.gst.status", None]}, GST_VERIFIED]},
-                    ]},
+                    "gstVerified": {"$eq": [{"$ifNull": ["$sellerData.gst.verified", False]}, True]},
                     "city": {"$ifNull": ["$sellerData.profile.city", "$legacySellerData.city"]},
                     "state": {"$ifNull": ["$sellerData.profile.state", "$legacySellerData.state"]},
                     "badgeType": {"$ifNull": ["$sellerData.badgeType", "$legacySellerData.badgeType", "none"]},
@@ -260,20 +331,23 @@ def create_enterprise_product_router(db):
             }}
         ]
         
-        # Execute both in parallel
+        # Phase 1: summary counts.
+        # Only ELIGIBLE counts are computed. The raw active-listing count used to be
+        # issued here to feed summary.totalActiveListingCount, but this endpoint is
+        # public (it takes no auth dependency), so that internal diagnostic figure is
+        # not exposed and the extra count_documents no longer has a consumer.
         import asyncio
         summary_task = db.sellerListings.aggregate(summary_pipeline).to_list(1)
         listings_task = db.sellerListings.aggregate(listings_pipeline).to_list(limit)
-        
+
         summary_result, listings = await asyncio.gather(summary_task, listings_task)
-        
+
         if not summary_result:
-            summary_result = [{"totalCount": [], "eligibleListingCount": [], "uniqueSellers": [], "verifiedSellers": [], "minPrice": [], "variantCount": [], "facets": []}]
-        
+            summary_result = [{"eligibleListingCount": [], "uniqueSellers": [], "verifiedSellers": [], "minPrice": [], "variantCount": [], "facets": []}]
+
         agg_result = summary_result[0]
-        
+
         # Extract values
-        total_count = agg_result["totalCount"][0]["count"] if agg_result["totalCount"] else 0
         eligible_listing_count = agg_result["eligibleListingCount"][0]["count"] if agg_result.get("eligibleListingCount") else 0
         unique_seller_count = agg_result["uniqueSellers"][0]["count"] if agg_result["uniqueSellers"] else 0
         verified_seller_count = agg_result["verifiedSellers"][0]["count"] if agg_result["verifiedSellers"] else 0
@@ -369,21 +443,23 @@ def create_enterprise_product_router(db):
                 "version": spec_template.get("version", 1) if spec_template else None
             } if spec_template else None,
             "summary": {
-                "sellerCount": unique_seller_count,  # F1: DISTINCT ELIGIBLE sellers (approved Phase 1 rules), not listings
-                "verifiedSellerCount": verified_seller_count,  # F1: eligible sellers with users.gst.verified == True
+                "sellerCount": unique_seller_count,  # F1: DISTINCT publicly eligible sellers (full 14-condition rule), not listings
+                "verifiedSellerCount": verified_seller_count,  # same eligible population, so it equals sellerCount
                 "listingCount": eligible_listing_count,  # F: ELIGIBLE active listings (public)
-                "totalActiveListingCount": total_count,  # All active listings (internal context)
                 "minPrice": min_price,
                 "variantCount": variant_count,
-                "totalPages": (total_count + limit - 1) // limit if total_count > 0 else 1
+                # Public pagination is driven by ELIGIBLE listings only: the raw
+                # count includes listings from sellers whose GST is not verified,
+                # which the seller-eligibility join removes from every returned page.
+                "totalPages": (eligible_listing_count + limit - 1) // limit if eligible_listing_count > 0 else 1
             },
             "availableFacets": facets,
             "sellers": sellers,
             "pagination": {
                 "page": page,
                 "limit": limit,
-                "total": total_count,
-                "pages": (total_count + limit - 1) // limit if total_count > 0 else 1
+                "total": eligible_listing_count,
+                "pages": (eligible_listing_count + limit - 1) // limit if eligible_listing_count > 0 else 1
             }
         }
         
@@ -408,22 +484,12 @@ def create_enterprise_product_router(db):
         Returns dynamic facets based on specTemplate fields.
         """
         from urllib.parse import unquote
-        from services.slug_resolver_service import create_slug_resolver
         
         decoded_id = unquote(product_id)
         
-        # Use token-based slug resolver for flexible URL matching
-        slug_resolver = create_slug_resolver(db)
-        product, _, _, _ = await slug_resolver.resolve_slug(decoded_id)
-        
-        if not product:
-            raise HTTPException(status_code=404, detail="Product not found")
-        
-        # Fetch full product document if we only have partial data
-        if "_id" in product and "specTemplateIds" not in product:
-            full_product = await db.products.find_one({"_id": product["_id"]})
-            if full_product:
-                product = full_product
+        # Public visibility gate before any facet read: a product with no eligible
+        # public listing returns 404 here, exactly as /enterprise does.
+        product = await _resolve_visible_product(decoded_id)
         
         product_oid = product["_id"]
         
@@ -434,9 +500,18 @@ def create_enterprise_product_router(db):
             template_id = template_ids[0] if isinstance(template_ids[0], ObjectId) else ObjectId(str(template_ids[0]))
             spec_template = await db.specTemplates.find_one({"_id": template_id})
         
-        # Build facet aggregation dynamically
+        # Build facet aggregation dynamically. Canonical public listing predicate:
+        # status active AND isActive true; the seller half of the policy (all
+        # nine conditions) is applied through the bounded seller lookup above,
+        # so the facet counts match exactly the listings the response shows.
+        eligible_sellers = await _eligible_seller_ids(product_oid)
         pipeline = [
-            {"$match": {"productId": product_oid, "status": "active"}},
+            {"$match": {
+                "productId": product_oid,
+                "status": "active",
+                "isActive": True,
+                "sellerId": {"$in": eligible_sellers},
+            }},
             {"$group": {
                 "_id": None,
                 "allAttributes": {"$push": "$searchableAttributes"},
@@ -509,23 +584,28 @@ def create_enterprise_product_router(db):
         4. Show related category products
         """
         from urllib.parse import unquote
-        from services.slug_resolver_service import create_slug_resolver
         
         decoded_id = unquote(product_id)
         
-        # Use token-based slug resolver for flexible URL matching
-        slug_resolver = create_slug_resolver(db)
-        product, _, _, _ = await slug_resolver.resolve_slug(decoded_id)
-        
-        if not product:
-            raise HTTPException(status_code=404, detail="Product not found")
+        # Public visibility gate before filtering: a product with no eligible
+        # public listing returns 404, so the level-4 fallback below can only ever
+        # run for a genuinely public product.
+        product = await _resolve_visible_product(decoded_id)
         
         product_oid = product["_id"]
         
+        # Public visibility for this surface: the listing half (status active AND
+        # isActive true) is part of every match below; the seller half (the full
+        # nine-condition rule) is applied by restricting to the eligible
+        # sellers, resolved once per request.
+        eligible_sellers = await _eligible_seller_ids(product_oid)
+
         # Build match filter
         match = {
             "productId": product_oid,
-            "status": "active"
+            "status": "active",
+            "isActive": True,
+            "sellerId": {"$in": eligible_sellers},
         }
         
         # Add attribute filters
@@ -561,62 +641,78 @@ def create_enterprise_product_router(db):
         
         total = await db.sellerListings.count_documents(match)
         
-        # Phase 2: Batch lookup seller profiles for companyName and badgeType
-        # Dual lookup: first from users collection, then from legacy sellers collection
-        seller_ids = list(set(r.get("sellerId") for r in results if r.get("sellerId")))
-        seller_profiles = {}
-        
-        if seller_ids:
-            # Primary lookup: users collection
-            users = await db.users.find(
-                {"_id": {"$in": seller_ids}},
-                {"profile.businessName": 1, "profile.city": 1, "profile.state": 1, "badgeType": 1, "sellerSlug": 1, "gst.verified": 1}
-            ).to_list(None)
-            
-            found_ids = set()
-            for s in users:
-                profile = s.get("profile", {})
-                seller_profiles[str(s["_id"])] = {
-                    "businessName": profile.get("businessName") or "Seller",
-                    "city": profile.get("city"),
-                    "state": profile.get("state"),
-                    "badgeType": s.get("badgeType", "none"),
-                    "sellerSlug": s.get("sellerSlug"),
-                    "gstVerified": seller_gst_is_verified(s)
-                }
-                found_ids.add(s["_id"])
-            
-            # Fallback: legacy sellers collection for IDs not found in users
-            missing_ids = [sid for sid in seller_ids if sid not in found_ids]
-            
-            if missing_ids:
-                legacy_sellers = await db.sellers.find(
-                    {"_id": {"$in": missing_ids}},
-                    {"businessName": 1, "city": 1, "state": 1, "badgeType": 1, "sellerSlug": 1}
+        async def _enrich_seller_profiles(rows):
+            """Attach seller display fields (companyName, gstVerified, city, ...).
+
+            Called on the FINAL result set, after any fallback level. Enriching
+            before the fallback chain left every fallback page reporting the
+            defaults ('Seller' / gstVerified false / no city) for sellers whose
+            eligibility the match had just established, so the same listing showed
+            different seller data depending on whether a filter fell back.
+
+            Eligibility is already decided by the match (condition 2) and the
+            eligible-seller restriction (condition 1); this only reads display
+            fields in two bounded queries, never one per row.
+            """
+            # Phase 2: Batch lookup seller profiles for companyName and badgeType
+            # Dual lookup: first from users collection, then from legacy sellers collection
+            seller_ids = list(set(r.get("sellerId") for r in rows if r.get("sellerId")))
+            seller_profiles = {}
+
+            if seller_ids:
+                # Primary lookup: users collection
+                users = await db.users.find(
+                    {"_id": {"$in": seller_ids}},
+                    {"profile.businessName": 1, "profile.city": 1, "profile.state": 1, "badgeType": 1, "sellerSlug": 1, "gst.verified": 1}
                 ).to_list(None)
-                # Legacy sellers collection carries no canonical gst.verified: default False
-                for s in legacy_sellers:
-                    sid_str = str(s["_id"])
-                    seller_profiles[sid_str] = {
-                        "businessName": s.get("businessName") or "Seller",
-                        "city": s.get("city"),
-                        "state": s.get("state"),
+
+                found_ids = set()
+                for s in users:
+                    profile = s.get("profile", {})
+                    seller_profiles[str(s["_id"])] = {
+                        "businessName": profile.get("businessName") or "Seller",
+                        "city": profile.get("city"),
+                        "state": profile.get("state"),
                         "badgeType": s.get("badgeType", "none"),
                         "sellerSlug": s.get("sellerSlug"),
-                        "gstVerified": False
+                        "gstVerified": seller_gst_is_verified(s)
                     }
-        
-        # Enrich results with seller data
-        for r in results:
-            sid = str(r.get("sellerId", ""))
-            seller_data = seller_profiles.get(sid, {"businessName": "Seller", "badgeType": "none", "gstVerified": False})
-            r["companyName"] = seller_data.get("businessName", "Seller")
-            r["gstVerified"] = seller_data.get("gstVerified") is True
-            r["badgeType"] = seller_data.get("badgeType", "none")
-            r["city"] = seller_data.get("city")
-            r["state"] = seller_data.get("state")
-            r["sellerSlug"] = seller_data.get("sellerSlug")
-        
+                    found_ids.add(s["_id"])
+
+                # Fallback: legacy sellers collection for IDs not found in users.
+                # Display fields only: a legacy record carries no canonical
+                # users.gst.verified, so it can never make a seller look verified.
+                missing_ids = [sid for sid in seller_ids if sid not in found_ids]
+
+                if missing_ids:
+                    legacy_sellers = await db.sellers.find(
+                        {"_id": {"$in": missing_ids}},
+                        {"businessName": 1, "city": 1, "state": 1, "badgeType": 1, "sellerSlug": 1}
+                    ).to_list(None)
+                    # Legacy sellers collection carries no canonical gst.verified: default False
+                    for s in legacy_sellers:
+                        sid_str = str(s["_id"])
+                        seller_profiles[sid_str] = {
+                            "businessName": s.get("businessName") or "Seller",
+                            "city": s.get("city"),
+                            "state": s.get("state"),
+                            "badgeType": s.get("badgeType", "none"),
+                            "sellerSlug": s.get("sellerSlug"),
+                            "gstVerified": False
+                        }
+
+            # Enrich results with seller data
+            for r in rows:
+                sid = str(r.get("sellerId", ""))
+                seller_data = seller_profiles.get(sid, {"businessName": "Seller", "badgeType": "none", "gstVerified": False})
+                r["companyName"] = seller_data.get("businessName", "Seller")
+                r["gstVerified"] = seller_data.get("gstVerified") is True
+                r["badgeType"] = seller_data.get("badgeType", "none")
+                r["city"] = seller_data.get("city")
+                r["state"] = seller_data.get("state")
+                r["sellerSlug"] = seller_data.get("sellerSlug")
+            return rows
+
         fallback_level = 0
         fallback_message = None
         
@@ -627,7 +723,12 @@ def create_enterprise_product_router(db):
                 fallback_level = 1
                 # Remove last filter
                 reduced_filters = dict(list(original_filters.items())[:-1])
-                match = {"productId": product_oid, "status": "active"}
+                match = {
+                    "productId": product_oid,
+                    "status": "active",
+                    "isActive": True,
+                    "sellerId": {"$in": eligible_sellers},
+                }
                 for key, condition in reduced_filters.items():
                     if isinstance(condition, dict):
                         match[f"searchableAttributes.{key}"] = condition
@@ -640,12 +741,19 @@ def create_enterprise_product_router(db):
                     .limit(request.limit)\
                     .to_list(request.limit)
                 total = await db.sellerListings.count_documents(match)
-                fallback_message = "Exact match not found. Showing results with fewer filters."
+                # Only claim a fallback when it actually returned rows.
+                if results:
+                    fallback_message = "Exact match not found. Showing results with fewer filters."
             
             # Level 2: Expand numeric range ±10%
             if total == 0:
                 fallback_level = 2
-                match = {"productId": product_oid, "status": "active"}
+                match = {
+                    "productId": product_oid,
+                    "status": "active",
+                    "isActive": True,
+                    "sellerId": {"$in": eligible_sellers},
+                }
                 for key, condition in original_filters.items():
                     if isinstance(condition, dict) and "$gte" in condition:
                         # Expand range
@@ -666,42 +774,104 @@ def create_enterprise_product_router(db):
                     .limit(request.limit)\
                     .to_list(request.limit)
                 total = await db.sellerListings.count_documents(match)
-                fallback_message = "Exact match not found. Showing similar specifications (±10%)."
+                if results:
+                    fallback_message = "Exact match not found. Showing similar specifications (±10%)."
             
             # Level 3: Show other variants of same product
             if total == 0:
                 fallback_level = 3
-                match = {"productId": product_oid, "status": "active"}
+                match = {
+                    "productId": product_oid,
+                    "status": "active",
+                    "isActive": True,
+                    "sellerId": {"$in": eligible_sellers},
+                }
                 results = await db.sellerListings.find(match)\
                     .sort(sort_field, sort_order)\
                     .skip(skip)\
                     .limit(request.limit)\
                     .to_list(request.limit)
                 total = await db.sellerListings.count_documents(match)
-                fallback_message = "Exact match not found. Showing all available variants."
+                if results:
+                    fallback_message = "Exact match not found. Showing all available variants."
             
             # Level 4: Show related category products
             if total == 0:
                 fallback_level = 4
                 product = await db.products.find_one({"_id": product_oid})
                 if product and product.get("categoryId"):
-                    # Get other products in same category
-                    related_products = await db.products.find({
-                        "categoryId": product["categoryId"],
-                        "_id": {"$ne": product_oid}
-                    }).limit(5).to_list(5)
-                    
-                    if related_products:
-                        related_ids = [p["_id"] for p in related_products]
-                        match = {"productId": {"$in": related_ids}, "status": "active"}
+                    from services.publication_eligibility import product_visible_filter
+
+                    # Eligibility is resolved BEFORE the five-product cut. Selecting
+                    # the first five category products and then checking their
+                    # listings dropped valid related products whenever an early
+                    # product had no eligible listing and a later one did.
+                    #
+                    # One aggregation keeps this at one round trip: products in the
+                    # category (the products collection is the source of truth for
+                    # categoryId) are joined to their listings, the joined listing is
+                    # restricted to condition 2 and its seller to condition 1, and
+                    # only products that keep at least one listing survive.
+                    eligible_related_ids = [
+                        doc["_id"]
+                        async for doc in db.products.aggregate([
+                            # Deleted products must never surface as related
+                            # products. product_visible_filter() is the canonical
+                            # rule (isDeleted not True, deletedAt null) and is
+                            # intersected here rather than restated by hand.
+                            {"$match": {
+                                **product_visible_filter(),
+                                "categoryId": product["categoryId"],
+                                "_id": {"$ne": product_oid},
+                            }},
+                            {"$lookup": {
+                                "from": "sellerListings",
+                                "let": {"pid": "$_id"},
+                                "pipeline": [
+                                    {"$match": {"$expr": {"$eq": ["$productId", "$$pid"]},
+                                               "status": "active",
+                                               "isActive": True}},
+                                    {"$lookup": {
+                                        "from": "users",
+                                        "localField": "sellerId",
+                                        "foreignField": "_id",
+                                        "as": "seller",
+                                    }},
+                                    {"$unwind": "$seller"},
+                                    {"$match": publishable_seller_match("seller")},
+                                    {"$limit": 1},
+                                ],
+                                "as": "publicListing",
+                            }},
+                            {"$match": {"publicListing": {"$ne": []}}},
+                            {"$sort": {"_id": 1}},
+                            {"$limit": 5},
+                            {"$project": {"_id": 1}},
+                        ])
+                    ]
+
+                    if eligible_related_ids:
+                        # Counts and rows come from the same eligible-only match.
+                        match = {
+                            "productId": {"$in": eligible_related_ids},
+                            "status": "active",
+                            "isActive": True,
+                            "sellerId": {"$in": await _eligible_seller_ids(eligible_related_ids)},
+                        }
                         results = await db.sellerListings.find(match)\
                             .sort(sort_field, sort_order)\
                             .skip(skip)\
                             .limit(request.limit)\
                             .to_list(request.limit)
                         total = await db.sellerListings.count_documents(match)
-                        fallback_message = "No listings found for this product. Showing related products in same category."
+                        if total:
+                            fallback_message = "No listings found for this product. Showing related products in same category."
         
+        # Seller display fields are attached once, on the FINAL result set, so the
+        # exact-match page and every fallback page report the same seller data for
+        # the same listing. Two bounded queries inside the helper - never one per row.
+        results = await _enrich_seller_profiles(results)
+
         # Format results
         formatted = []
         
@@ -865,12 +1035,15 @@ def create_enterprise_product_router(db):
         }
     
     @router.post("/ranking/config")
-    async def update_ranking_config(updates: Dict[str, float]):
+    async def update_ranking_config(updates: Dict[str, float], admin: dict = _admin_dep):
         """
-        Update ranking weight configuration.
-        
-        Allows A/B testing and tuning of ranking weights.
-        
+        Update ranking weight configuration. ADMIN ONLY.
+
+        These weights reorder every buyer's search results marketplace-wide, so
+        the write path requires platform admin. The public read path
+        (``GET /ranking/config``) is intentionally left open — see the handler
+        below.
+
         Example:
         {"subscription_pro": 20, "location_same_state": 12}
         """
@@ -894,9 +1067,12 @@ def create_enterprise_product_router(db):
         }
     
     @router.post("/ranking/reset")
-    async def reset_ranking_config():
+    async def reset_ranking_config(admin: dict = _admin_dep):
         """
-        Reset ranking weights to defaults.
+        Reset ranking weights to defaults. ADMIN ONLY.
+
+        Mutates the same marketplace-wide weights as ``POST /ranking/config``,
+        so it carries the same authorization.
         """
         ranking_config.reset_weights()
         return {

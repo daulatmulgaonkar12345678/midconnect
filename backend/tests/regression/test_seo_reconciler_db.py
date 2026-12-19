@@ -57,7 +57,7 @@ async def _with_db(fn):
             # Fresh: refreshed after the last source change.
             # Validated by the SEO worker (APPROVED); without a status it is stale (fail closed).
             {"_id": fresh_id, "name": f"fresh-{tag}", "isActive": True, "updatedAt": T_OLD, "seoFreshAt": T_NEW,
-             "seoValidationStatus": "APPROVED", "categoryId": fresh_cat_id, "seoCategoryVersion": 1},
+             "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "categoryId": fresh_cat_id, "seoCategoryVersion": 1},
             # Never refreshed.
             {"_id": unfreshed_id, "name": f"never-{tag}", "isActive": True, "updatedAt": T_OLD},
         ])

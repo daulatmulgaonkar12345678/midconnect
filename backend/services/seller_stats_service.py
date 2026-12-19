@@ -4,20 +4,29 @@ F1 — PRODUCT SELLER STATS (single authoritative seller-count aggregation)
 
 One $facet aggregation per product that computes, from sellerListings:
 
-- listingCount:         ELIGIBLE active listings (listing's seller is live and
-                        not deleted / deactivated / suspended / banned / unverified).
-                        This is the public number;
+- listingCount:         ELIGIBLE active listings - active, published listings
+                        whose seller has verified GST. This is the public number;
 - totalActiveListingCount: ALL active listings, regardless of seller state
                         (internal/admin context only, never a supplier claim);
 - sellerCount:          DISTINCT ELIGIBLE sellers — the authoritative number
                         displayed to buyers as the supplier count;
 - verifiedSellerCount:  DISTINCT ELIGIBLE sellers whose users.gst.verified
-                        is True.
+                        is True (the same set, so it equals sellerCount).
 
-Eligibility mirrors the approved Phase 1 seller rules (city_eligibility_service):
-a seller is eligible only when a live seller document exists and that seller
-has sellerStatus in the shared PUBLISHABLE_SELLER_STATUSES allowlist. A missing
-or unknown sellerStatus is an exclusion (fail closed), matching public visibility.
+Eligibility is the approved public seller eligibility rule and nothing else: the
+listing must be ``status == "active"`` with ``isActive == True``, and its seller
+document must satisfy all nine conditions of
+``publication_eligibility.seller_visibility_gates`` (applied through
+``publishable_seller_match``) - the seller role; Boolean ``gst.verified``; a
+non-empty ``gst.number``; ``gst.status == "verified"``; ``status`` and
+``accountStatus`` both "active"; ``isActive`` true; ``deletedAt`` null or
+missing; and no ban or suspension. Email verification, profile completion,
+``canLogin`` and ``sellerStatus`` approval are deliberately NOT conditions: they
+must never hide a published product. That predicate is applied here, not
+restated, so the buyer-facing
+supplier count cannot drift from what is publicly visible.
+
+``sellerStatus`` is deliberately not part of the public rule and is not read.
 
 Counting happens inside MongoDB ($group by sellerId) — no per-seller queries,
 no Python-side fan-out, one round-trip per product.
@@ -27,7 +36,7 @@ from typing import Any, Dict
 
 from bson import ObjectId
 
-from services.publication_eligibility import PUBLISHABLE_SELLER_STATUSES
+from services.publication_eligibility import publishable_seller_match
 
 
 def build_product_seller_stats_pipeline(product_id: ObjectId) -> list:
@@ -36,40 +45,26 @@ def build_product_seller_stats_pipeline(product_id: ObjectId) -> list:
         # Public listings only: an inactive listing never contributes to any count.
         {"$match": {"productId": product_id, "status": "active", "isActive": True}},
         # Left join: the listing itself always counts toward totalActiveListingCount,
-        # but only listings with a live seller document can count toward a
-        # seller (same exclusion as the city eligibility service's inner
-        # join, expressed via the sellerEligible flag).
+        # but only listings whose seller passes the canonical public eligibility
+        # match can count toward a seller. The sub-pipeline applies
+        # ``publishable_seller_match`` itself, so this count and the product gate
+        # share one definition of an eligible seller.
         {"$lookup": {
             "from": "users",
-            "localField": "sellerId",
-            "foreignField": "_id",
-            "as": "seller",
+            "let": {"sid": "$sellerId"},
+            "pipeline": [
+                {"$match": {"$expr": {"$eq": ["$_id", "$$sid"]}}},
+                {"$project": {"_id": 0, "seller": "$$ROOT"}},
+                {"$match": publishable_seller_match("seller")},
+            ],
+            "as": "eligibleSeller",
         }},
-        {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
         {"$addFields": {
-            # Central policy: GST verified AND not suspended/banned (fail closed).
-            "sellerEligible": {"$and": [
-                {"$ne": [{"$ifNull": ["$seller", None]}, None]},
-                {"$ne": ["$seller.accountStatus", "deleted"]},
-                {"$ne": ["$seller.isActive", False]},
-                # Explicit allowlist, shared with the public publication policy.
-                {"$in": [{"$ifNull": ["$seller.sellerStatus", None]}, list(PUBLISHABLE_SELLER_STATUSES)]},
-                # GST: either representation, matching publication_eligibility.
-                {"$or": [
-                    {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
-                    {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, "verified"]},
-                ]},
-                {"$not": {"$in": [{"$ifNull": ["$seller.status", None]}, ["suspended", "banned"]]}},
-                {"$ne": [{"$ifNull": ["$seller.isBanned", False]}, True]},
-                {"$ne": [{"$ifNull": ["$seller.isSuspended", False]}, True]},
-            ]},
-            "sellerVerified": {"$and": [
-                {"$ne": [{"$ifNull": ["$seller", None]}, None]},
-                {"$or": [
-                    {"$eq": [{"$ifNull": ["$seller.gst.verified", False]}, True]},
-                    {"$eq": [{"$ifNull": ["$seller.gst.status", None]}, "verified"]},
-                ]},
-            ]},
+            # Central public seller eligibility: one lookup hit means every
+            # condition of the shared rule held. Nothing is re-derived here.
+            "sellerEligible": {"$gt": [{"$size": "$eligibleSeller"}, 0]},
+            # sellerVerified carries the same population, so it equals sellerCount.
+            "sellerVerified": {"$gt": [{"$size": "$eligibleSeller"}, 0]},
         }},
         {"$facet": {
             "totalActiveListingCount": [{"$count": "n"}],

@@ -231,8 +231,24 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
         category_id: Optional[str] = None,
         limit: int = Query(default=50, le=100)
     ):
-        """Get all products marked as raw_material type"""
-        query = {"product_type": "raw_material", "isActive": {"$ne": False}}
+        """Get all products marked as raw_material type.
+
+        Public discovery surface. Conditions applied, via the shared policy rather
+        than any local rule:
+
+        1. the product exists and is not soft-deleted (``isDeleted`` not true,
+           ``deletedAt`` null) -- ``public_product_query`` applies the product half;
+        2. at least one of its seller listings is active (``status == "active"``
+           and ``isActive`` true) with a seller satisfying the nine public seller
+           conditions.
+
+        The product's own ``isActive`` and every SEO/category field are NOT
+        visibility restrictions, and a category's active state does not hide a
+        published product.
+        """
+        from services.publication_eligibility import public_product_query
+
+        query = {"product_type": "raw_material"}
         
         if category_id:
             try:
@@ -240,7 +256,9 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
             except:
                 pass
         
-        products = await db.products.find(query).limit(limit).to_list(limit)
+        products = await db.products.find(
+            await public_product_query(db, query)
+        ).limit(limit).to_list(limit)
         
         return [
             {
@@ -263,12 +281,32 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
         Get sellers for a raw material product with their rates.
         
         Returns sellers with rate_per_kg for price calculation.
+
+        404 when the product does not exist, is soft-deleted, or is not a
+        raw-material product: without this check any product id would return an
+        empty-or-populated seller list, and the raw-material calculator could be
+        pointed at a product with no raw-material pricing semantics at all.
         """
         try:
             product_oid = ObjectId(product_id)
         except:
             raise HTTPException(status_code=400, detail="Invalid product ID")
         
+        # Existence, type, and the product half of the public policy (not
+        # soft-deleted). Composed from the shared helper so the deletion rule has
+        # one definition; the product's own isActive is deliberately not read.
+        from services.publication_eligibility import product_visible_filter
+        product = await db.products.find_one(
+            {"$and": [
+                {"_id": product_oid},
+                {"product_type": "raw_material"},
+                product_visible_filter(),
+            ]},
+            {"_id": 1, "product_type": 1}
+        )
+        if not product or product.get("product_type") != "raw_material":
+            raise HTTPException(status_code=404, detail="Product not found")
+
         # Build query
         query = {
             "productId": product_oid,
@@ -283,7 +321,10 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
                 {"material_supported": {"$exists": False}}  # Support all materials
             ]
         
-        # Get listings with seller info
+        # Get listings with seller info. The seller must satisfy all nine public
+        # conditions (the shared predicate); a listing whose seller document is
+        # missing or ineligible is dropped rather than shown as "Seller".
+        from services.publication_eligibility import publishable_seller_match
         pipeline = [
             {"$match": query},
             {"$lookup": {
@@ -292,7 +333,8 @@ def create_raw_material_router(db, require_admin, require_verified_seller=None):
                 "foreignField": "_id",
                 "as": "seller"
             }},
-            {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+            {"$unwind": "$seller"},
+            {"$match": publishable_seller_match("seller")},
             {"$project": {
                 "_id": 1,
                 "sellerId": 1,

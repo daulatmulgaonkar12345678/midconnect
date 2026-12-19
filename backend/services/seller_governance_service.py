@@ -4,14 +4,20 @@ SELLER GOVERNANCE SERVICE - Phase B
 
 Lead Governance Enforcement + Seller Status Management
 
-When seller suspended:
-- Cannot accept new leads
-- Cannot create quotes
-- Removed from ranking
-- Listings hidden
-- Quote page still accessible historically
+Suspension is an AUTHORIZATION decision, not a visibility one. When a seller
+is suspended they cannot accept new leads, cannot create quotes and are removed
+from ranking; products they had already published stay publicly visible,
+because public visibility is decided only by
+``services.publication_eligibility`` (seller ``gst.verified == True`` plus an
+active, active-flagged listing).
 
-All queries must check: if seller.status != active → block
+To remove a specific listing from public discovery, use an explicit
+listing-level moderation/unpublication action (or GST revocation); do not add
+seller governance flags to public product queries. Quote pages stay accessible
+historically.
+
+Authorization queries must still check: if seller.status != active -> block
+write operations.
 """
 
 from datetime import datetime, timezone
@@ -178,12 +184,22 @@ class SellerGovernanceService:
     ) -> Dict[str, Any]:
         """
         Suspend a seller.
-        
+
         Effects:
         - Cannot accept leads
         - Cannot create quotes
-        - Listings hidden from search
+        - Cannot publish or manage listings (authorization is revoked)
         - Removed from ranking
+
+        Listings the seller already published keep their stored `status` and
+        `isActive`: governance restricts *authorization*, not public visibility.
+        Public visibility is decided solely by `services.publication_eligibility`
+        (the seller's `gst.verified is True` plus an active, active-flagged
+        listing), and that module deliberately excludes governance state. Writing
+        `isActive: False` here would silently unpublish live products and, because
+        `unsuspend_seller` never republished them, lose the seller's publication
+        state permanently. Individual listing moderation is the way to take a
+        specific listing down.
         """
         now = datetime.now(timezone.utc)
         
@@ -222,16 +238,14 @@ class SellerGovernanceService:
         if result.modified_count == 0:
             return {"success": False, "message": "Seller not found, banned, or no change applied"}
         
-        # Hide all seller listings
-        await self.db.sellerListings.update_many(
-            {"sellerId": seller_id},
-            {"$set": {
-                "isActive": False,
-                "hiddenReason": "seller_suspended",
-                "hiddenAt": now
-            }}
-        )
-        # SEO: hidden listings must drop out of product pages and offers.
+        # The seller's listings are deliberately left untouched. Suspension
+        # revokes authorization (seller_is_publishable below and the seller write
+        # scopes), and the seller can no longer publish, edit or deactivate a
+        # listing while suspended. Their already-published listings remain
+        # publicly visible under the two-condition visibility policy.
+        #
+        # SEO: eligibility is unchanged, but the seller's products are
+        # re-evaluated so nothing derived from authorization goes stale.
         from services.seo_refresh_queue import enqueue_for_seller
         await enqueue_for_seller(self.db, seller_id, "seller_suspended")
         
@@ -328,7 +342,7 @@ class SellerGovernanceService:
         
         return {
             "success": True,
-            "message": "Seller unsuspended. Listings must be manually restored.",
+            "message": "Seller unsuspended. Existing listings were not modified.",
             "sellerId": str(seller_id),
             "status": SellerStatus.ACTIVE
         }

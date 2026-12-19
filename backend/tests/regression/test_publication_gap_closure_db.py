@@ -2,13 +2,13 @@
 PR #1 publication-policy coverage gaps (disposable MongoDB only, 127.0.0.1:27117).
 
 Covers, through the real GET /api/products route:
-  1. GST fallback: gst.status == "verified" is accepted when gst.verified is
-     missing or false (publication_eligibility.seller_gst_is_verified rule).
-  2. Missing sellerStatus fails closed: the seller's products and prices never
-     reach public counts.
-  3. Stale seoCategoryVersion: /products excludes a product whose stamped
-     category version differs from the category's current seoVersion
-     (seo_category_events.category_version_lookup_stages, enabled by default).
+  1. GST authority: only gst.verified === true authorizes; the legacy
+gst.status == "verified" text is descriptive and never authorizes
+     (publication_eligibility.seller_gst_is_verified; Phase-1 audit).
+  2. Missing sellerStatus does NOT fail closed: sellerStatus is governance, not
+     public visibility, so the seller's product, supplier count and price are kept.
+  3. A stale seoCategoryVersion does NOT exclude a product: the category SEO
+     version is reported, never enforced on the public product list.
 
 Nothing here re-implements policy: expected outcomes are derived from the rule
 text in publication_eligibility.py and seo_category_events.py.
@@ -47,7 +47,8 @@ async def _seed_seller(db, gst, seller_status=None, status="active"):
     doc = {
         "_id": sid, "roles": ["seller"], "isSeller": True, "email": f"{sid}@test.local",
         "gst": gst, "profile": {"city": "pune"}, "status": status, "accountStatus": "active",
-    }
+        "isActive": True,
+        "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True}
     if seller_status is not None:
         doc["sellerStatus"] = seller_status
     await db.users.insert_one(doc)
@@ -66,7 +67,7 @@ async def _seed_product(db, cat, slug, seo_category_version=1, name="Gap Pump"):
         "_id": pid, "name": name, "slug": slug, "categoryId": cat,
         "family": "Pump", "variant": "Centrifugal", "active": True, "isActive": True,
         "status": "active", "description": "centrifugal pump", "unit": "pcs",
-        "seoValidationStatus": "APPROVED", "seoCategoryVersion": seo_category_version,
+        "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "seoCategoryVersion": seo_category_version,
     })
     return pid
 
@@ -146,17 +147,24 @@ def _card(items, pid):
     return next((p for p in items if str(p.get("_id") or p.get("id")) == str(pid)), None)
 
 
-# ---------------- 1. GST fallback: gst.status == "verified" ----------------
+# ---------------- 1. GST authority: users.gst.verified is Boolean True ----------------
 
 @pytest.mark.parametrize("gst, expect_visible", [
-    ({"status": "verified"}, True),                     # verified status, verified flag absent
-    ({"status": "verified", "verified": False}, True),  # status wins: either representation counts
-    ({"status": "pending", "verified": False}, False),  # neither representation
-    ({"verified": False}, False),                       # flag explicitly false, no status
+    ({"status": "verified"}, False),                     # legacy status alone: descriptive, never authorizes
+    ({"status": "verified", "verified": False}, False),   # an explicit False always wins over the status text
+    ({"status": "pending", "verified": False}, False),    # neither representation
+    ({"verified": False}, False),                        # flag explicitly false, no status
+    ({"verified": True}, False),                         # verified but no number/status
+    ({"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}, True),
 ])
 def test_gst_fallback_matches_publication_predicate(gst, expect_visible):
-    """/products must agree with seller_gst_is_verified: gst.status 'verified' is
-    accepted on its own; otherwise verification is required."""
+    """/products must agree with seller_gst_is_verified: gst.verified Boolean True.
+
+    `gst.status` is descriptive only (UdyogConnect_Architecture_Audit_Phase1,
+    "status is descriptive only; code that tests gst.status would wrongly
+    authorize"). A status text therefore neither authorizes publication nor
+    overrides an explicit verified=False.
+    """
     async def seed(db):
         cat = await _seed_category(db)
         seller = await _seed_seller(db, gst=gst, seller_status="approved")
@@ -180,13 +188,16 @@ def test_gst_fallback_matches_publication_predicate(gst, expect_visible):
 
 # ---------------- 2. Missing sellerStatus fails closed ----------------
 
-def test_missing_seller_status_excluded_from_products_counts_and_prices():
-    """Verified GST but no sellerStatus field: the product must not be public, and
-    the seller's 1-unit price must not set minPrice on a shared product."""
+def test_missing_seller_status_does_not_restrict_products_counts_or_prices():
+    """Verified GST but no sellerStatus field: the seller publishes normally.
+
+    ``sellerStatus`` is a governance field, not a public visibility condition, so a
+    seller without it contributes its product, its supplier count and its price.
+    """
     async def seed(db):
         cat = await _seed_category(db)
-        approved = await _seed_seller(db, gst={"verified": True}, seller_status="approved")
-        missing = await _seed_seller(db, gst={"verified": True}, seller_status=None)
+        approved = await _seed_seller(db, gst={"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}, seller_status="approved")
+        missing = await _seed_seller(db, gst={"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}, seller_status=None)
         shared = await _seed_product(db, cat, SLUG, name="Shared Pump")
         await _seed_listing(db, approved, shared, cat, price=42)
         await _seed_listing(db, missing, shared, cat, price=1)
@@ -199,23 +210,26 @@ def test_missing_seller_status_excluded_from_products_counts_and_prices():
         assert resp.status_code == 200
         items = _items(resp)
         card = _card(items, ids["shared"])
-        assert card is not None, "approved seller's product must still show"
-        assert card["sellerCount"] == 1, "seller without sellerStatus must not count"
-        assert card["minPrice"] == 42, "seller without sellerStatus must not set the minimum"
-        assert _card(items, ids["solo"]) is None, "product with only a sellerStatus-less seller must be hidden"
+        assert card is not None, "approved seller's product must show"
+        assert card["sellerCount"] == 2, "a seller without sellerStatus still counts as a supplier"
+        assert card["minPrice"] == 1, "the sellerStatus-less seller's price still sets the minimum"
+        solo = _card(items, ids["solo"])
+        assert solo is not None, "a product published only by a sellerStatus-less seller is public"
+        assert solo["minPrice"] == 5
 
     _run(_with_app(seed, check))
 
 
 # ---------------- 3. Stale seoCategoryVersion ----------------
 
-def test_stale_category_version_excluded_from_products():
-    """Product stamped with seoCategoryVersion 1 while the category is now at 2:
-    /products (category_version_lookup_stages) must exclude it, and a product at the
-    current version with the same seller must still show."""
+def test_stale_category_version_does_not_restrict_products():
+    """Product stamped with seoCategoryVersion 1 while the category is now at 2.
+
+    The category SEO version is a reporting field; both products must be public.
+    """
     async def seed(db):
         cat = await _seed_category(db, seo_version=2)
-        seller = await _seed_seller(db, gst={"verified": True}, seller_status="approved")
+        seller = await _seed_seller(db, gst={"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}, seller_status="approved")
         stale = await _seed_product(db, cat, SLUG, seo_category_version=1, name="Stale Pump")
         current = await _seed_product(db, cat, SLUG + "-current", seo_category_version=2, name="Current Pump")
         await _seed_listing(db, seller, stale, cat, price=42)
@@ -226,8 +240,8 @@ def test_stale_category_version_excluded_from_products():
         resp = await client.get("/api/products")
         assert resp.status_code == 200
         items = _items(resp)
-        assert _card(items, ids["stale"]) is None, "stale seoCategoryVersion must not be public"
-        assert _card(items, ids["current"]) is not None, "current seoCategoryVersion must stay public"
+        assert _card(items, ids["stale"]) is not None, "a stale seoCategoryVersion must not hide a product"
+        assert _card(items, ids["current"]) is not None, "current seoCategoryVersion stays public"
 
     _run(_with_app(seed, check))
 

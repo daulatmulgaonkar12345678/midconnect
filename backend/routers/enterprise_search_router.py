@@ -23,6 +23,7 @@ import logging
 from services.search_normalization_service import search_normalizer, ParsedQuery
 from services.pincode_geocode_service import geocode_service, GeoLocation
 from services.seller_location_service import create_seller_location_service
+from services.publication_eligibility import publishable_seller_match
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +55,20 @@ class SearchRequest(BaseModel):
     sortBy: str = "relevance"
 
 
-def create_enterprise_search_router(db, require_auth=None):
+def create_enterprise_search_router(db, require_auth=None, require_admin=None):
     """
     Factory function to create enterprise search router.
+
+    AUTHENTICATION POLICY:
+    - Buyer-facing search and location autocomplete stay public by design.
+    - POST /search/locations/rebuild is a maintenance operation that rewrites
+      the activeSellerCities collection and MUST be admin-only. It therefore
+      takes the application's existing trusted admin dependency
+      (server.py `require_admin`, the same dual-check admin authorization used
+      by every /api/admin/* route).
+    - `require_admin` is required for that route: if a caller mounts this
+      router without passing it, the route answers 503 instead of running
+      unauthenticated (fail closed, never public by omission).
     """
     router = APIRouter(prefix="/search", tags=["Enterprise Search"])
     
@@ -167,14 +179,42 @@ def create_enterprise_search_router(db, require_auth=None):
             logger.error(f"Location check error: {e}")
             return {"hasSellers": False, "error": str(e)}
     
+    async def _admin_dependency_not_configured():
+        # Fail-closed stand-in: mounting the router without the admin dependency
+        # must never turn a destructive maintenance route into a public one.
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_DEPENDENCY_NOT_CONFIGURED",
+        )
+
+    admin_dependency = (
+        require_admin if require_admin is not None else _admin_dependency_not_configured
+    )
+
     @router.post("/locations/rebuild")
-    async def rebuild_active_seller_cities():
+    async def rebuild_active_seller_cities(
+        allow_empty: bool = Query(
+            False,
+            description=(
+                "Publish an empty city snapshot even though the live collection "
+                "is non-empty. Refused by default."
+            ),
+        ),
+        admin: dict = Depends(admin_dependency),
+    ):
         """
         Admin endpoint to rebuild activeSellerCities collection.
         Call this if data gets out of sync.
+
+        ADMIN ONLY. The rebuild is built and verified in a separate collection
+        and only swapped into place when complete; on any failure the live
+        collection is left exactly as it was (see
+        SellerLocationService.rebuild_active_seller_cities).
         """
         try:
-            count = await location_service.rebuild_active_seller_cities()
+            count = await location_service.rebuild_active_seller_cities(
+                allow_empty=allow_empty
+            )
             return {"success": True, "citiesWithSellers": count}
         except Exception as e:
             logger.error(f"Rebuild error: {e}")
@@ -444,8 +484,9 @@ def create_enterprise_search_router(db, require_auth=None):
             
             # 1. Product name matches (from products collection)
             product_regex = {"$regex": search_q, "$options": "i"}
-            # Central publication policy: SEO approved, not deleted/deactivated,
-            # and at least one eligible active seller listing.
+            # Central publication policy: the product record must exist and at least
+            # one GST-verified seller's active listing must publish it. SEO status and
+            # product lifecycle flags are not public visibility restrictions.
             from services.publication_eligibility import public_product_query
             products = await db.products.find(
                 await public_product_query(db, {"name": product_regex}),
@@ -464,7 +505,6 @@ def create_enterprise_search_router(db, require_auth=None):
             if len(suggestions) < limit:
                 # Search by productName in sellerListings
                 from services.publication_eligibility import publishable_seller_match, product_visibility_stage
-                from services.seo_category_events import category_version_lookup_stages
                 listings = await db.sellerListings.aggregate([
                     {"$match": {
                         "isActive": True,
@@ -474,15 +514,14 @@ def create_enterprise_search_router(db, require_auth=None):
                             {"searchableText": {"$regex": search_q, "$options": "i"}}
                         ]
                     }},
-                    # Eligible seller (GST verified, not suspended/banned).
+                    # Eligible seller: the nine public conditions (central policy).
                     {"$lookup": {"from": "users", "localField": "sellerId", "foreignField": "_id", "as": "seller"}},
                     {"$unwind": "$seller"},
                     {"$match": publishable_seller_match("seller")},
-                    # Public product: SEO approved, not deleted/deactivated.
+                    # Public product: the product record must exist.
                     {"$lookup": {"from": "products", "localField": "productId", "foreignField": "_id", "as": "product_info"}},
                     {"$unwind": "$product_info"},
                     product_visibility_stage("product_info"),
-                    *category_version_lookup_stages("product_info"),
                     {"$group": {"_id": "$productName"}},
                     {"$limit": 5}
                 ]).to_list(5)
@@ -499,18 +538,45 @@ def create_enterprise_search_router(db, require_auth=None):
             # 3. If still not enough, try fuzzy matching
             if len(suggestions) < 3:
                 fuzzy_result = await smart_search.get_smart_autocomplete(q, limit=5)
-                for s in fuzzy_result.get("suggestions", []):
-                    if s.get("text") not in [x.get("text") for x in suggestions]:
+                # The fuzzy index is built from every product name in the
+                # catalogue, so on its own it would surface products whose only
+                # sellers are not publishable (no verified GST, unapproved,
+                # suspended). Resolve the candidates through the one central
+                # publication policy before any of them reaches a buyer.
+                already = [x.get("text") for x in suggestions]
+                candidates = [
+                    name for name in dict.fromkeys(
+                        s.get("text") for s in (fuzzy_result.get("suggestions") or [])
+                        if s.get("text")
+                    )
+                    if name not in already
+                ]
+                if candidates:
+                    from services.publication_eligibility import public_product_query
+                    eligible_docs = await db.products.find(
+                        await public_product_query(db, {"name": {"$in": candidates}}),
+                        {"name": 1},
+                    ).to_list(len(candidates))
+                    eligible_names = {d.get("name") for d in eligible_docs}
+                    for name in candidates:
+                        if name not in eligible_names:
+                            continue
                         suggestions.append({
                             "type": "product",
-                            "text": s.get("text"),
-                            "matchType": s.get("matchType", "fuzzy"),
+                            "text": name,
+                            "matchType": "fuzzy",
                             "icon": "package"
                         })
             
             # 3. Category matches
+            # SSOT: `categories` stores `isActive` (camelCase boolean). The previous
+            # `is_active` filter matched no document (no writer or migration ever
+            # produced that key), so category suggestions were always empty.
+            # `$ne: False` matches every other category reader (/categories/all,
+            # /admin/categories): a soft-deleted category (isActive=False) is
+            # excluded, and a legacy row without the field stays visible.
             categories = await db.categories.find(
-                {"name": product_regex, "is_active": True},
+                {"name": product_regex, "isActive": {"$ne": False}},
                 {"name": 1}
             ).limit(3).to_list(3)
             
@@ -708,9 +774,12 @@ def create_enterprise_search_router(db, require_auth=None):
                 pass
         elif parsed.category_hint:
             # Try to find category by name
+            # SSOT: `categories.isActive` (camelCase). `is_active` is never written,
+            # so this lookup always returned None and the category-hint filter was
+            # silently dropped, falling through to weaker fallback levels.
             cat = await db.categories.find_one({
                 "name": {"$regex": parsed.category_hint, "$options": "i"},
-                "is_active": True
+                "isActive": {"$ne": False}
             })
             if cat:
                 base_query["categoryId"] = cat["_id"]
@@ -837,29 +906,59 @@ def create_enterprise_search_router(db, require_auth=None):
         sort = sort_options.get(sort_by, sort_options["relevance"])
         
         # Execute query
-        total = await db.sellerListings.count_documents(query)
+        # Count with the SAME publication joins as the page below, so `total`
+        # (and therefore pagination) agrees with the listings actually returned:
+        # the product record must exist and the seller must satisfy the full
+        # central public seller eligibility policy (publishable_seller_match),
+        # not GST verification alone.
+        count_pipeline = [
+            {"$match": query},
+            {"$lookup": {
+                "from": "products",
+                "localField": "productId",
+                "foreignField": "_id",
+                "as": "product",
+                "pipeline": [{"$project": {"_id": 1}}]
+            }},
+            {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": False}},
+            {"$lookup": {
+                "from": "users",
+                "localField": "sellerId",
+                "foreignField": "_id",
+                "as": "seller",
+                "pipeline": [{"$match": publishable_seller_match(None)}, {"$project": {"_id": 1}}]
+            }},
+            {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": False}},
+            {"$count": "total"},
+        ]
+        count_rows = await db.sellerListings.aggregate(count_pipeline).to_list(1)
+        total = count_rows[0]["total"] if count_rows else 0
         
         pipeline = [
             {"$match": query},
             {"$sort": dict(sort)},
             {"$skip": skip},
             {"$limit": limit},
-            # Lookup product info
+            # Lookup product info: the product record must exist (its lifecycle
+            # flags are not public visibility restrictions).
             {"$lookup": {
                 "from": "products",
                 "localField": "productId",
                 "foreignField": "_id",
                 "as": "product"
             }},
-            {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": True}},
-            # Lookup seller info
+            {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": False}},
+            # Lookup seller info. Only sellers passing the full central public
+            # eligibility policy survive the inner join, so an unverified or
+            # otherwise ineligible seller is never returned.
             {"$lookup": {
                 "from": "users",
                 "localField": "sellerId",
                 "foreignField": "_id",
-                "as": "seller"
+                "as": "seller",
+                "pipeline": [{"$match": publishable_seller_match(None)}]
             }},
-            {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+            {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": False}},
             # Lookup category
             {"$lookup": {
                 "from": "categories",

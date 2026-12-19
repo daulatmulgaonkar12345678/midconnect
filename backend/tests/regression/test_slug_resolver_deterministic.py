@@ -128,7 +128,7 @@ def seeded(base_url):
             "name": "Industrial Electric Motor 5HP",
             "slug": canonical,
             "isActive": True,
-            "seoValidationStatus": "APPROVED",
+            "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
             "legacySlugs": [legacy_slug],
             "legacyIds": [legacy_id],
             "categoryId": category_oid,
@@ -156,6 +156,10 @@ def seeded(base_url):
     listing["sellerId"] = seller_id
     seller_doc = {"_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
                   "sellerStatus": "active",
+                  # Active account: part of the central publication policy (services/publication_eligibility.py).
+                  "accountStatus": "active", "isActive": True,
+                  "status": "active", "canLogin": True, "deletedAt": None,
+                  "profileComplete": True, "isEmailVerified": True,
                   "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}}
 
     async def seed():

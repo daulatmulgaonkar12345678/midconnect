@@ -39,7 +39,9 @@ async def _eligible_listing(db, product_id):
         "_id": seller_id, "roles": ["seller"], "isSeller": True,
         "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
         "sellerStatus": "active",
-    })
+        # Active account: part of the central publication policy.
+        "accountStatus": "active", "isActive": True,
+        "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True, "status": "active"})
     await db.sellerListings.insert_one({
         "status": "active", "isActive": True,
         "productId": product_id, "sellerId": seller_id, "city": "pune",
@@ -75,15 +77,22 @@ async def _visible_for_seo_state(seo_fields):
                 client.close()
 
 
-@pytest.mark.parametrize("seo_fields,expected_visible", [
-    ({}, False),                                          # missing status
-    ({"seoValidationStatus": None}, False),               # null status
-    ({"seoValidationStatus": "PENDING"}, False),
-    ({"seoValidationStatus": "REJECTED"}, False),
-    ({"seoValidationStatus": "approved"}, False),         # wrong case is unknown -> closed
-    ({"seoValidationStatus": "SOMETHING_ELSE"}, False),   # unknown status -> closed
-    ({"seoValidationStatus": "APPROVED"}, True),
+@pytest.mark.parametrize("seo_fields", [
+    {},                                          # missing status
+    {"seoValidationStatus": None},               # null status
+    {"seoValidationStatus": "PENDING"},
+    {"seoValidationStatus": "REJECTED"},
+    {"seoValidationStatus": "approved"},         # wrong case
+    {"seoValidationStatus": "SOMETHING_ELSE"},   # unknown status
+    {"seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1"},
+    {"seoValidationStatus": "APPROVED", "seoSourceFingerprint": "dead", "seoContentVersion": "cv9",
+     "seoValidatedContentVersion": "cv1"},      # unbound approval
 ])
-def test_sitemap_seo_approval_gate(seo_fields, expected_visible):
+def test_sitemap_seo_state_never_hides_a_published_product(seo_fields):
+    """Product SEO status/validation/freshness is NOT a visibility condition.
+
+    Approved policy: GST verified + active listing publishes the URL, whatever
+    the SEO pipeline says about the product.
+    """
     slugs = _run(_visible_for_seo_state(seo_fields))
-    assert (slugs == ["vfd-seo-gate-supplier-india"]) is expected_visible
+    assert slugs == ["vfd-seo-gate-supplier-india"], seo_fields

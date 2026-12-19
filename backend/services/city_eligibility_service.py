@@ -3,11 +3,18 @@ PHASE 1 CITY ELIGIBILITY AGGREGATION
 ====================================
 Grouped product-city eligibility for the sitemap (`mode=all`).
 
-Approved rules:
-- Seller excluded when users.accountStatus == "deleted", users.isActive == false,
-  or users.sellerStatus in {"suspended", "banned"}.
-  A missing sellerStatus is NOT an exclusion. canLogin is not an exclusion.
-- Product must be active (isActive != false) with a non-empty slug.
+Approved rules (central policy: services.publication_eligibility):
+- Seller included only when it satisfies the nine public conditions
+  (`seller_visibility_gates`): the seller role, verified GST (flag, number and
+  status), an active account (`status`, `accountStatus`, `isActive`), no
+  `deletedAt`, and no governance block (`isBanned`, `isSuspended`,
+  banned/suspended `status`).
+  `sellerStatus`, `canLogin`, `profileComplete` and email verification are
+  deliberately NOT read - none of them may hide a published product. A missing
+  seller document fails closed: absence never publishes.
+- Product record must exist with a non-empty slug. Product isActive/isDeleted and
+  SEO state are NOT visibility restrictions.
+- Listing must be status == "active" AND isActive == true.
 - City: the seller's CANONICAL city (services/seller_city.py): users.profile.city
   (trimmed, lowercased); top-level users.city only when profile.city is blank.
   Listing-level city / sellerCity are NOT location sources and are ignored.
@@ -28,11 +35,9 @@ from typing import Any, Dict, List
 
 from services.seller_city import normalize_city, seller_city_expr
 from services.publication_eligibility import (
-    PUBLISHABLE_SELLER_STATUSES,
     product_visibility_stage,
     publishable_seller_match,
 )
-from services.seo_category_events import category_version_lookup_stages
 
 NUMERIC_TYPES = ["double", "int", "long", "decimal"]
 
@@ -58,26 +63,23 @@ def build_eligibility_pipeline(allowed_cities: List[str], max_pairs: int) -> Lis
     """Pipeline returning one document per eligible (productSlug, city) group.
 
     Publication rules come from services.publication_eligibility (the central
-    policy) and services.seo_category_events (category-version gate), so this
-    path cannot be weaker than the product detail/list/sitemap paths.
+    policy), so this path cannot disagree with the product detail/list/sitemap
+    paths: an active, active-flagged listing whose seller satisfies all nine
+    public seller conditions, and whose product record exists and is not
+    soft-deleted.
     """
     return [
         {"$match": {"status": "active", "isActive": True}},
         {"$lookup": {"from": "users", "localField": "sellerId", "foreignField": "_id", "as": "seller"}},
         {"$unwind": "$seller"},  # inner join: listings with no seller document are dropped
-        {"$match": {
-            "seller.accountStatus": {"$ne": "deleted"},
-            "seller.isActive": {"$ne": False},
-            "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
-        }},
-        # Central seller policy: GST verified (either representation), not suspended/banned.
+        # Central seller policy: the full nine public seller conditions
+        # (roles, GST verification, account state, deletion, governance block).
         {"$match": publishable_seller_match("seller")},
         {"$lookup": {"from": "products", "localField": "productId", "foreignField": "_id", "as": "product_info"}},
         {"$unwind": "$product_info"},
-        # Central product policy: not deleted/inactive and SEO APPROVED.
+        # Central product policy: the record must exist and not be soft-deleted
+        # (isDeleted not true, deletedAt null). Nothing else is read.
         product_visibility_stage("product_info"),
-        # Category exists and product seoCategoryVersion == category seoVersion (fail closed).
-        *category_version_lookup_stages("product_info"),
         {"$addFields": {"product": "$product_info"}},
         {"$match": {
             "product.slug": {"$nin": [None, ""]},

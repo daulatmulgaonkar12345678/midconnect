@@ -357,21 +357,19 @@ def create_reviews_router(db, get_current_user):
             except Exception:
                 pass
 
-        # Central publication policy: the product must be publicly visible AND this
-        # listing's seller must be publishable (GST verified, not suspended/banned).
-        # Otherwise the same 404 as a missing listing, so the details cannot be read
-        # by direct id.
-        from services.publication_eligibility import product_is_publicly_visible, seller_is_publishable
+        # Central publication policy: the product record must exist, the listing must be
+        # active (status == "active" and isActive is True), and the seller must satisfy
+        # all nine public conditions (services/publication_eligibility.
+        # seller_visibility_gates), not merely GST verification. Otherwise the same 404
+        # as a missing listing, so the details cannot be read by direct id.
+        from services.publication_eligibility import product_is_publicly_visible, seller_is_publicly_visible
         if not product_is_publicly_visible(product):
             raise HTTPException(status_code=404, detail="Seller listing not found")
-        from services.seo_category_events import product_is_category_current
-        if not await product_is_category_current(db, product):
-            raise HTTPException(status_code=404, detail="Seller listing not found")
-        if listing.get("status") != "active" or listing.get("isActive") is False:
+        if listing.get("status") != "active" or listing.get("isActive") is not True:
             raise HTTPException(status_code=404, detail="Seller listing not found")
         
         seller_ref = await db.users.find_one({"_id": listing.get("sellerId")}) if listing.get("sellerId") else None
-        if not seller_is_publishable(seller_ref):
+        if not seller_is_publicly_visible(seller_ref):
             raise HTTPException(status_code=404, detail="Seller listing not found")
 
         # Get seller profile from users collection (where profile data is stored)

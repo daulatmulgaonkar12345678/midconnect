@@ -114,10 +114,10 @@ class Fixture:
         await db.users.insert_many([
             {"_id": self.seller_id, "tag": self.tag, "roles": ["seller"],
              "accountStatus": "active", "isActive": True, "sellerStatus": seller_status,
-             "gst": {"verified": gst_verified}},
+             "gst": {"verified": gst_verified, "number": "27AAAAA0000A1Z5"}, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True, "status": "active"},
             {"_id": self.other_seller_id, "tag": self.tag, "roles": ["seller"],
              "accountStatus": "active", "isActive": True, "sellerStatus": "approved",
-             "gst": {"verified": True}},
+             "gst": {"verified": True, "number": "27AAAAA0000A1Z5"}, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True, "status": "active"},
         ])
         await db.sellerListings.insert_many([
             {"_id": self.listing_id, "tag": self.tag, "sellerId": self.seller_id,
@@ -183,19 +183,28 @@ def _fastapi(app_module):
 
 
 def _seller_get(client, app_module, fx, listing_id, as_seller_id):
-    """GET the seller SEO status route as the given seller (dependency overridden)."""
+    """GET the seller SEO status route as the given seller (dependencies overridden).
+
+    The route depends on ``require_seller_account``; ``require_verified_seller`` is
+    overridden too so the real Firebase path is never reached in this environment.
+    """
     seller = _as_user(client, app_module, as_seller_id)
-    dep = app_module.require_verified_seller
+    overrides = {}
 
     async def _override():
         return seller
 
+    for name in ("require_seller_account", "require_verified_seller"):
+        dep = getattr(app_module, name, None)
+        if dep is not None:
+            overrides[dep] = _override
     app_module_fastapi = _fastapi(app_module)
-    app_module_fastapi.dependency_overrides[dep] = _override
+    app_module_fastapi.dependency_overrides.update(overrides)
     try:
         return client.get(f"/api/seller/listings/{listing_id}/seo-status")
     finally:
-        app_module_fastapi.dependency_overrides.pop(dep, None)
+        for dep in overrides:
+            app_module_fastapi.dependency_overrides.pop(dep, None)
 
 
 def _admin_get(client, app_module, product_id):
@@ -226,15 +235,18 @@ def test_1_new_product_without_seo_status_is_pending_not_approved(client, app_mo
     assert stored.get("seoValidationStatus") is None
     assert body["seoState"] == "PENDING"
     assert body["seoState"] != "APPROVED"
-    assert body["publication"]["eligible"] is False
+    # The SEO state is reported, never enforced: a pending product is still eligible.
+    assert body["publication"]["eligible"] is True
 
 
 def test_2_pending_seo_with_open_job_reports_pending(client, app_module, seeded):
     fx = seeded(validation=None, job={"status": "PENDING"})
     body = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
     assert body["seoState"] == "PENDING"
-    assert body["publication"]["eligible"] is False
-    assert any(b["area"] == "SEO" for b in body["publication"]["blockers"])
+    assert body["publication"]["eligible"] is True
+    assert not any(b["area"] == "SEO" for b in body["publication"]["blockers"]), (
+        "SEO state must not appear as a publication blocker"
+    )
 
 
 def test_3_product_being_processed_reports_processing(client, app_module, seeded):
@@ -258,7 +270,8 @@ def test_5_rejected_seo_exposes_safe_validation_errors(client, app_module, seede
     stored = _persisted_seo(client, app_module, fx.product_id)
     assert body["seoState"] == "REJECTED"
     assert body["seoValidationErrors"] == stored["seoValidationErrors"]
-    assert body["publication"]["eligible"] is False
+    # Reported, not enforced.
+    assert body["publication"]["eligible"] is True
 
 
 def test_6_failed_generation_reports_failed_with_sanitized_error(client, app_module, seeded):
@@ -288,11 +301,12 @@ def test_8_unverified_gst_blocks_publication_despite_approved_seo(client, app_mo
     assert any(b["area"] == "GST" for b in body["publication"]["blockers"])
 
 
-def test_9_category_version_mismatch_blocks_despite_approved_seo(client, app_module, seeded):
+def test_9_category_version_mismatch_does_not_block_publication(client, app_module, seeded):
+    """The category SEO version is reported, not enforced: the listing stays eligible."""
     fx = seeded(validation="APPROVED", category_version=0)  # stamped 0, category is 1
     body = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
-    assert body["publication"]["eligible"] is False
-    assert any(b["area"] == "CATEGORY" for b in body["publication"]["blockers"])
+    assert body["publication"]["eligible"] is True
+    assert not any(b["area"] == "CATEGORY" for b in body["publication"]["blockers"])
 
 
 def test_10_unauthorized_seller_cannot_read_another_sellers_status(client, app_module, seeded):

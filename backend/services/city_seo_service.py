@@ -19,7 +19,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from bson import ObjectId
 
 from services.seller_city import normalize_city as canonical_city, seller_city_expr
-from services.publication_eligibility import PUBLISHABLE_SELLER_STATUSES, publishable_seller_match
+from services.publication_eligibility import publishable_seller_match
 
 logger = logging.getLogger("city_seo_service")
 
@@ -92,7 +92,7 @@ class CitySEOService:
         # applying the approved Phase 1 seller rules so the page count can
         # never contradict the sitemap eligibility service.
         pipeline = [
-            {"$match": {"productId": product_id, "status": "active"}},
+            {"$match": {"productId": product_id, "status": "active", "isActive": True}},
             {"$lookup": {
                 "from": "users",
                 "localField": "sellerId",
@@ -100,13 +100,10 @@ class CitySEOService:
                 "as": "seller"
             }},
             {"$unwind": "$seller"},  # inner join: listings without a seller doc are dropped
-            {"$match": {
-                "seller.accountStatus": {"$ne": "deleted"},
-                "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
-                # Central policy: GST verified, not suspended/banned (fail closed).
-                **publishable_seller_match("seller"),
-            }},
+            # Central seller policy (services.publication_eligibility): the full
+            # nine-condition public seller rule, not GST alone. Governance blocks
+            # (banned/suspended) are one of those nine conditions.
+            {"$match": publishable_seller_match("seller")},
             # Canonical seller city (profile.city, top-level fallback).
             {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
             {"$match": {"_sellerCity": normalized_city}},
@@ -133,7 +130,8 @@ class CitySEOService:
         normalized_city = self.normalize_city(city)
         city_slug = self.generate_city_slug(city)
         
-        # Get product (publication policy: SEO-approved, not deleted/deactivated)
+        # Get product (publication policy: only the product record must exist; SEO and
+        # lifecycle fields do not restrict public visibility)
         from services.publication_eligibility import with_product_visibility
         product = await self.db.products.find_one(
             with_product_visibility({"slug": product_slug}),
@@ -148,9 +146,6 @@ class CitySEOService:
                 "seoDescription": 1
             }
         )
-        from services.seo_category_events import product_is_category_current
-        if product is not None and not await product_is_category_current(self.db, product):
-            product = None
         
         if not product:
             return None
@@ -165,13 +160,13 @@ class CitySEOService:
         if not is_eligible or seller_count <= 0:
             return None
         
-        # Get city-specific sellers. Mirrors the approved Phase 1 seller rules
-        # (inner join on users; excludes deleted / deactivated / suspended /
-        # banned accounts) so every displayed card is a counted eligible seller.
+        # Get city-specific sellers. Public eligibility is the nine-condition
+        # rule, so every displayed card is a counted eligible seller.
         sellers = await self.db.sellerListings.aggregate([
             {"$match": {
                 "productId": product["_id"],
-                "status": "active"
+                "status": "active",
+                "isActive": True
             }},
             {"$lookup": {
                 "from": "users",
@@ -180,13 +175,8 @@ class CitySEOService:
                 "as": "seller"
             }},
             {"$unwind": "$seller"},
-            {"$match": {
-                "seller.accountStatus": {"$ne": "deleted"},
-                "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
-                # Central policy: GST verified, not suspended/banned (fail closed).
-                **publishable_seller_match("seller"),
-            }},
+            # Central seller policy: the nine public conditions.
+            {"$match": publishable_seller_match("seller")},
             {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
             {"$match": {"_sellerCity": normalized_city}},
             {"$project": {
@@ -232,7 +222,7 @@ class CitySEOService:
         # Generate city-specific SEO using the programmatic template system.
         # Reuses seo_service wherever possible — no new architecture.
         from services.seo_service import (
-            seo_service, SUPPORTED_INTENTS, get_template_type,
+            seo_service, SEOService, SUPPORTED_INTENTS, get_template_type,
             TOP_CITIES, get_city_local_data,
         )
 
@@ -245,12 +235,23 @@ class CitySEOService:
             city=city_title, min_price=min_price, seller_count=seller_count,
             intent=normalized_intent,
         )
-        # Fallback for very long names
-        if len(seo_title) > 65 or len(seo_title) < 30:
-            seo_title = f"{product_name} in {city_title} | UdyogConnect"
-            if len(seo_title) > 65:
+        # Fallback for names the builder cannot fit. The floor is the canonical
+        # contract's (this used to be a separate 30), so a city title can no
+        # longer be served at a length the product approval gate would reject.
+        # The 65 cap is this page type's own tighter preference: stricter than
+        # the hard 70 maximum is allowed, a lower floor is not.
+        if len(seo_title) > 65 or len(seo_title) < SEOService.SEO_TITLE_MIN_LEN:
+            fallback = f"{product_name} in {city_title} | UdyogConnect"
+            if len(fallback) < SEOService.SEO_TITLE_MIN_LEN:
+                # Very short product names: the longer form still fits the cap and
+                # reaches the floor, using the builder's own vocabulary.
+                longer = f"{product_name} Suppliers in {city_title} | UdyogConnect"
+                if SEOService.SEO_TITLE_MIN_LEN <= len(longer) <= 65:
+                    fallback = longer
+            if len(fallback) > 65:
                 max_pn = 65 - len(f" in {city_title} | UdyogConnect") - 3
-                seo_title = f"{product_name[:max_pn]}... in {city_title} | UdyogConnect"
+                fallback = f"{product_name[:max_pn]}... in {city_title} | UdyogConnect"
+            seo_title = fallback
 
         # City-aware, intent-aware description (140-160 chars)
         seo_description = seo_service.generate_seo_description(
@@ -389,7 +390,8 @@ class CitySEOService:
         pipeline = [
             {"$match": {
                 "productId": product_id,
-                "status": "active"
+                "status": "active",
+                "isActive": True
             }},
             {"$lookup": {
                 "from": "users",
@@ -398,15 +400,9 @@ class CitySEOService:
                 "as": "seller"
             }},
             {"$unwind": "$seller"},
-            # F2: apply the approved Phase 1 seller rules so every linked city
-            # actually has eligible supply (page would 404 otherwise).
-            {"$match": {
-                "seller.accountStatus": {"$ne": "deleted"},
-                "seller.isActive": {"$ne": False},
-                "seller.sellerStatus": {"$in": list(PUBLISHABLE_SELLER_STATUSES)},
-                # Central policy: GST verified, not suspended/banned (fail closed).
-                **publishable_seller_match("seller"),
-            }},
+            # Every linked city must have eligible supply: the nine public seller
+            # conditions all hold (services.publication_eligibility).
+            {"$match": publishable_seller_match("seller")},
             # Canonical seller city: profile.city, top-level city fallback, normalized.
             {"$addFields": {"_sellerCity": seller_city_expr("$seller")}},
             {"$group": {
