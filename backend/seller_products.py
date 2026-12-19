@@ -38,6 +38,7 @@ import logging
 
 from guards.enterprise_listing_guard import enterprise_guard
 from services.seller_location_service import create_seller_location_service
+from services.publication_eligibility import seller_is_publishable
 from services.seo_refresh_queue import enqueue_for_listing as _enqueue_seo_for_listing
 from services.seo_refresh_queue import enqueue_for_product as _enqueue_seo_for_product
 
@@ -149,17 +150,82 @@ class InquiryReport(BaseModel):
 
 # ==================== ROUTER FACTORY ====================
 
-def create_seller_router(db, require_auth, require_verified_seller, require_gst_verified_seller=None):
+def create_seller_router(
+    db,
+    require_auth,
+    require_verified_seller,
+    require_gst_verified_seller=None,
+    require_seller_account=None,
+):
     """
     Create seller product management router.
     FINAL ARCHITECTURE: 4-layer model with variantId
+
+    ``require_seller_account`` admits seller-side READS without deciding the
+    operation; it falls back to ``require_verified_seller`` so an older caller
+    that passes only three arguments keeps its previous admission bar.
     """
     router = APIRouter(prefix="/seller", tags=["Seller Products"])
+
+    if require_seller_account is None:
+        require_seller_account = require_verified_seller
     
     from services.product_variant_service import ProductVariantService
     variant_service = ProductVariantService(db)
-    
+
     # ==================== HELPER FUNCTIONS ====================
+
+    async def _resolve_actor_scope(user: dict, permission: str):
+        """Resolve (seller_doc, actor_doc) for this request.
+
+        The seller-side data scope is the account that OWNS the listings. For a
+        plain seller or admin that is the caller. For an active employee it is the
+        EMPLOYER: ``/api/seller/listings`` must scope and authorize exactly like
+        ``/api/listings`` (which resolves the same scope through
+        ``require_seller_scope``), otherwise an employee permitted by the
+        centralized policy is refused here while being accepted there, and the
+        two listing APIs stop sharing one authorization policy.
+
+        Employee authorization is delegated to ``resolve_seller_write_scope`` -
+        the ONE implementation ``require_seller_scope`` also uses - so this helper
+        cannot invent a second policy. Being an active employee is not a
+        permission: `permission` names the operation this route performs, and an
+        employee that does not hold it is refused. That keeps the operations
+        apart (viewing listings does not grant publishing, editing details does
+        not grant pricing, managing inquiries does not grant deletion).
+
+        The employer must resolve to an eligible seller account; a missing or
+        ineligible employer denies the request rather than silently falling back
+        to the employee's own (empty) seller scope.
+
+        Returns ``(seller_doc, actor_doc)``; ``seller_doc`` drives ownership and
+        eligibility checks, ``actor_doc`` is the human making the request.
+        """
+        from services.account.identity import (
+            has_employee_context,
+            load_account,
+        )
+        from utils.permissions import resolve_seller_write_scope
+
+        account = load_account(user)
+        is_employee_account = has_employee_context(account) and (
+            account.has_role("employee") or account.declared_account_type == "employee"
+        )
+        if not is_employee_account:
+            return user, user
+
+        # Raises (fail closed) for a non-active employee, an employee without
+        # this operation's permission, or an employer that is not an eligible
+        # seller account.
+        scope = await resolve_seller_write_scope(db, user, permission)
+        employer = await db.users.find_one({"_id": ObjectId(scope.seller_id)})
+        if not employer:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "EMPLOYER_INELIGIBLE", "message": "Your employer's seller account is not eligible for this action."},
+            )
+        return employer, user
+
     
     def check_seller_role(user: dict) -> bool:
         return "seller" in user.get("roles", [])
@@ -168,6 +234,13 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         return user.get("gst", {}).get("verified", False)
     
     def get_seller_status(user: dict) -> dict:
+        """Draft and publish permissions for a seller account.
+
+        canCreateDraft: valid seller role only (drafts are allowed without GST).
+        canPublish: seller role AND the shared publication policy
+        (seller_is_publishable: GST verified, sellerStatus active/approved,
+        not deleted/inactive/suspended/banned). Missing sellerStatus fails closed.
+        """
         roles = user.get("roles", [])
         gst = user.get("gst", {})
         is_seller = "seller" in roles
@@ -177,8 +250,9 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             "isSeller": is_seller,
             "gstVerified": is_verified,
             "gstPending": is_pending,
+            "sellerStatus": user.get("sellerStatus"),
             "canCreateDraft": is_seller,
-            "canPublish": is_seller and is_verified
+            "canPublish": is_seller and seller_is_publishable(user)
         }
     
     def validate_listing_completeness(listing: dict) -> None:
@@ -410,6 +484,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
                 return "GST verification rejected. Please re-submit valid GST documents."
             else:
                 return "GST verification required to publish products."
+        if not status["canPublish"]:
+            return "Your seller account is not approved for publishing. You can still create drafts."
         return "You are a verified seller."
     
     # ==================== LISTING ENDPOINTS ====================
@@ -420,7 +496,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_verified_seller)
     ):
         """Create a new seller listing"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             product_oid = ObjectId(data.productId)
@@ -614,14 +691,15 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     
     @router.get("/listings")
     async def get_my_listings(
-        seller: dict = Depends(require_verified_seller),
+        seller: dict = Depends(require_seller_account),
         status: Optional[str] = Query(None),
         categoryId: Optional[str] = Query(None),
         page: int = Query(1, ge=1),
         limit: int = Query(20, ge=1, le=100)
     ):
         """Get all listings for the current seller"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         query = {"sellerId": seller_oid}
         if status:
@@ -664,7 +742,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     @router.get("/listings/{listing_id}/seo-status")
     async def get_listing_seo_status(
         listing_id: str,
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Seller-safe SEO processing status and publication explanation for one listing.
 
@@ -673,7 +751,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         revealed. Read-only: this route never sets SEO approval.
         """
         from services.seo_status_service import load_product_status_inputs, seller_view
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
 
         try:
             listing_oid = ObjectId(listing_id)
@@ -694,10 +773,11 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     @router.get("/listings/{listing_id}")
     async def get_listing(
         listing_id: str,
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Get a specific listing with full details"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -773,7 +853,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_verified_seller)
     ):
         """Update a listing"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -893,10 +974,10 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         
         if data.status is not None:
             if data.status == "active":
-                seller_status = get_seller_status(seller)
+                seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+                seller_status = get_seller_status(seller_scope)
                 if not seller_status["canPublish"]:
-                    gst = seller.get("gst", {})
-                    raise HTTPException(status_code=403, detail=f"GST verification required. Status: {gst.get('status', 'pending')}")
+                    raise HTTPException(status_code=403, detail="Seller account does not meet publication requirements. GST verification required.")
                 pricing_tiers = listing.get("pricingTiers", [])
                 moq = listing.get("moq") or data.moq
                 if not pricing_tiers:
@@ -937,7 +1018,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_verified_seller)
     ):
         """Update pricing tiers only"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_inventory")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -976,7 +1058,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         Quick update rate/kg for raw material listings.
         Sellers can update this daily to reflect current market rates.
         """
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_inventory")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -1026,14 +1109,16 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_verified_seller)
     ):
         """Publish a draft listing"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        # Scope: the account that owns the listing (employer for an employee),
+        # so this route shares one authorization policy with POST /api/listings.
+        seller_scope, actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
-        seller_status = get_seller_status(seller)
+        seller_status = get_seller_status(seller_scope)
         if not seller_status["canPublish"]:
-            gst = seller.get("gst", {})
-            raise HTTPException(status_code=403, detail=f"GST verification required. Status: {gst.get('status', 'pending')}")
+            raise HTTPException(status_code=403, detail="Seller account does not meet publication requirements. GST verification required.")
         
-        account_status = seller.get("sellerStatus")
+        account_status = seller_scope.get("sellerStatus")
         if account_status not in ("active", "approved"):
             raise HTTPException(status_code=403, detail="Seller account is not active")
         
@@ -1061,7 +1146,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         # Update activeSellerCities count
         try:
             location_service = create_seller_location_service(db)
-            profile = seller.get("profile", {})
+            profile = seller_scope.get("profile", {})
             city = profile.get("city")
             state = profile.get("state")
             if city and state:
@@ -1077,7 +1162,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_auth)
     ):
         """Pre-publish validation check"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -1106,12 +1192,12 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
                 field_errors[field] = config["message"]
         
         is_complete = len(missing_fields) == 0
-        seller_status = get_seller_status(seller)
-        gst = seller.get("gst", {})
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_status = get_seller_status(seller_scope)
+        gst = seller_scope.get("gst", {})
         gst_verified = seller_status["gstVerified"]
-        account_status = seller.get("sellerStatus")
-        account_active = account_status in ("active", "approved")
-        can_publish = is_complete and gst_verified and account_active
+        account_status = seller_scope.get("sellerStatus")
+        can_publish = is_complete and seller_status["canPublish"]
         
         return {
             "listingId": listing_id,
@@ -1131,7 +1217,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         seller: dict = Depends(require_verified_seller)
     ):
         """Pause a listing"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -1148,6 +1235,12 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
             {"$set": {"status": "paused", "is_active": False, "isActive": False, "updatedAt": now}}
         )
         await _enqueue_seo_for_listing(db, listing_oid, "listing_deactivated")
+
+        # The seller may no longer have an active listing here.
+        try:
+            await create_seller_location_service(db).refresh_counts_for_seller(seller_oid)
+        except Exception as e:
+            logger.warning(f"Failed to update seller city count: {e}")
         
         return {"message": "Listing paused", "status": "paused"}
     
@@ -1158,7 +1251,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         hardDelete: bool = Query(False)
     ):
         """Archive or permanently delete a listing"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_listings")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             listing_oid = ObjectId(listing_id)
@@ -1176,8 +1270,14 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         # Both writes are scoped to the seller so ownership is enforced at the write too.
         if hardDelete:
             result = await db.sellerListings.delete_one({"_id": listing_oid, "sellerId": seller_oid})
-            if result.deleted_count == 1:
-                await _enqueue_seo_for_product(db, product_id, "listing_removed")
+            if result.deleted_count != 1:
+                # Nothing was removed (listing vanished or ownership changed since lookup).
+                raise HTTPException(status_code=404, detail="Listing not found")
+            await _enqueue_seo_for_product(db, product_id, "listing_removed")
+            try:
+                await create_seller_location_service(db).refresh_counts_for_seller(seller_oid)
+            except Exception as e:
+                logger.warning(f"Failed to update seller city count: {e}")
             return {"message": "Listing permanently deleted"}
         else:
             now = datetime.now(timezone.utc)
@@ -1185,18 +1285,26 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
                 {"_id": listing_oid, "sellerId": seller_oid},
                 {"$set": {"status": "archived", "is_active": False, "isActive": False, "updatedAt": now}}
             )
+            if result.matched_count == 0:
+                raise HTTPException(status_code=404, detail="Listing not found")
             if result.modified_count == 1:
+                # Only a real state change enqueues; an already-archived listing is an idempotent success.
                 await _enqueue_seo_for_product(db, product_id, "listing_removed")
+                try:
+                    await create_seller_location_service(db).refresh_counts_for_seller(seller_oid)
+                except Exception as e:
+                    logger.warning(f"Failed to update seller city count: {e}")
             return {"message": "Listing archived", "status": "archived"}
     
     # ==================== DASHBOARD & STATS ====================
     
     @router.get("/dashboard")
     async def get_seller_dashboard(
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Get seller dashboard summary"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_reports")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         pipeline = [
             {"$match": {"sellerId": seller_oid}},
@@ -1225,12 +1333,13 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     
     @router.get("/stats")
     async def get_seller_stats(
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Get seller statistics"""
         from services.subscription_service import get_effective_subscription, check_and_update_monthly_usage
         
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_reports")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             total_listings = await db.sellerListings.count_documents({"sellerId": seller_oid})
@@ -1271,12 +1380,13 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     
     @router.get("/subscription")
     async def get_subscription_status(
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Get seller's subscription status"""
         from services.subscription_service import get_subscription_status_for_seller
         
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_dashboard")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         status_data = await get_subscription_status_for_seller(db, seller_oid)
         
         status_data["upgradeInfo"] = {
@@ -1300,11 +1410,14 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     
     @router.get("/status")
     async def get_seller_status_endpoint(
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Get seller's current status"""
-        status = get_seller_status(seller)
-        gst = seller.get("gst", {})
+        # Report the account that owns the listings (employer for an employee),
+        # matching how every other route in this router scopes its data.
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_dashboard")
+        status = get_seller_status(seller_scope)
+        gst = seller_scope.get("gst", {})
         
         return success_response({
             "isSeller": status["isSeller"],
@@ -1313,6 +1426,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
                 "status": gst.get("status"),
                 "verified": gst.get("verified", False)
             },
+            "sellerStatus": status["sellerStatus"],
             "permissions": {
                 "canCreateDraft": status["canCreateDraft"],
                 "canPublish": status["canPublish"]
@@ -1443,13 +1557,14 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     
     @router.get("/inquiries")
     async def get_seller_inquiries(
-        seller: dict = Depends(require_verified_seller),
+        seller: dict = Depends(require_seller_account),
         status: Optional[str] = Query(None),
         page: int = Query(1, ge=1),
         limit: int = Query(20, ge=1, le=100)
     ):
         """Get seller inquiries with buyer masking"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "view_enquiries")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         query = {"sellerId": seller_oid}
         if status and status in ["pending", "accepted", "rejected", "reported", "new"]:
@@ -1547,7 +1662,7 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     async def accept_inquiry(
         inquiry_id: str,
         data: InquiryAccept,
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """
         Accept an inquiry with a quote.
@@ -1565,7 +1680,8 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
         from services.quotation_service import get_quotation_service, QuoteCreateRequest
         import urllib.parse
         
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_enquiries")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         # ============================================================
         # STEP 1: PRICE VALIDATION - Prevent ₹0 quotes
@@ -1771,10 +1887,11 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     async def reject_inquiry(
         inquiry_id: str,
         data: InquiryReject,
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Reject an inquiry"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_enquiries")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         
         try:
             inquiry = await db.inquiries.find_one({"_id": ObjectId(inquiry_id), "sellerId": seller_oid})
@@ -1803,10 +1920,11 @@ def create_seller_router(db, require_auth, require_verified_seller, require_gst_
     async def report_inquiry(
         inquiry_id: str,
         data: InquiryReport,
-        seller: dict = Depends(require_verified_seller)
+        seller: dict = Depends(require_seller_account)
     ):
         """Report a problematic inquiry"""
-        seller_oid = ObjectId(seller["_id"]) if isinstance(seller["_id"], str) else seller["_id"]
+        seller_scope, _actor = await _resolve_actor_scope(seller, "manage_enquiries")
+        seller_oid = ObjectId(seller_scope["_id"]) if isinstance(seller_scope["_id"], str) else seller_scope["_id"]
         seller_id_str = str(seller_oid)
         
         try:

@@ -6,7 +6,7 @@ Marketplace-standard SEO content generation for UdyogConnect.
 Features:
 - CTR-optimized titles with intent words, pricing, and year
 - Dynamic meta descriptions (140-160 chars, CTA-driven)
-- 500-900 word on-page content with FAQ + Market Insights
+- 300-700 word on-page content (SEO_CONTENT_WORD_MIN/MAX), enforced by the generator
 - Enhanced JSON-LD (Product, AggregateOffer, BreadcrumbList, Organization, FAQ)
 - Internal linking with city page URLs
 - Category-based keyword injection
@@ -104,6 +104,24 @@ class SEOService:
     
     SITE_NAME = "UdyogConnect"
     SITE_URL = "https://udyogconnect.in"
+
+    # ==================== SEO CONTENT CONTRACT ====================
+    # ONE contract, read by the generator, the validator and the serving path.
+    # Before this existed three numbers disagreed (test <=700, endpoint docstring
+    # 300-500, generator docstring 500-900) and the generator emitted ~1,286
+    # words, violating all three. Change a number here, nowhere else.
+    # ONE title policy, read by the generator, the approval gate, the serving
+    # path and every regeneration trigger. Before this the numbers disagreed:
+    # approval enforced 50-70 while serving accepted 30-70, so a stored 30-49
+    # character title was served although the approval gate would have rejected
+    # it. 50 is the intended floor, not an arbitrary change: the builder below
+    # explicitly lifts short titles above 50 and the gate has always used 50.
+    SEO_CONTENT_WORD_MIN = 300      # below this the page is thin
+    SEO_CONTENT_WORD_MAX = 700      # above this the block is unwieldy
+    SEO_TITLE_MIN_LEN = 50          # hard floor, every stage
+    SEO_TITLE_MAX_LEN = 70          # hard ceiling (55-65 is the preferred band)
+    # A title must carry both, or it is regenerated from the builder.
+    SEO_TITLE_REQUIRED_SUBSTRINGS = ("india", SITE_NAME.lower())
     
     # SEO v2.1 - Max slug length
     MAX_SLUG_LENGTH = 90
@@ -453,6 +471,132 @@ class SEOService:
         max_len = 65 - len(f" Suppliers India | {cls.SITE_NAME}") - 3
         return f"{clean_name[:max(max_len,10)]}... Suppliers India | {cls.SITE_NAME}"
     
+    # ==================== SEO CONTRACT ENFORCEMENT ====================
+
+    @staticmethod
+    def count_seo_content_words(content: str) -> int:
+        """Words in an SEO block, counted the way the contract test counts them.
+
+        Markdown control characters are removed first so a heading or a bold
+        run does not inflate the count. This is the single counting rule: the
+        generator trims against it, the validator reports it and the tests
+        assert it, so they cannot drift apart.
+        """
+        if not content:
+            return 0
+        return len(re.sub(r"[#*\-]", "", content).split())
+
+    @classmethod
+    def title_needs_regeneration(cls, title: str) -> bool:
+        """True when a stored title falls outside the contract.
+
+        One predicate for every stage. The refresh worker, the bulk endpoint and
+        the request path used to keep their own length rule (<50 and <30), which
+        is how a title could be acceptable to one stage and rejected by another.
+        """
+        return not cls.validate_seo_title(title)["ok"]
+
+    @classmethod
+    def validate_seo_title(cls, title: str) -> dict:
+        """Check a title against the contract.
+
+        Returns ``{"ok": bool, "length": int, "issues": [str, ...]}``. The
+        issues are deterministic and ordered, so a caller can log them.
+        """
+        value = (title or "").strip()
+        lowered = value.lower()
+        issues = []
+        if not value:
+            issues.append("empty")
+        else:
+            if len(value) < cls.SEO_TITLE_MIN_LEN:
+                issues.append(f"shorter than {cls.SEO_TITLE_MIN_LEN}")
+            if len(value) > cls.SEO_TITLE_MAX_LEN:
+                issues.append(f"longer than {cls.SEO_TITLE_MAX_LEN}")
+            for needed in cls.SEO_TITLE_REQUIRED_SUBSTRINGS:
+                if needed not in lowered:
+                    issues.append(f"missing '{needed}'")
+        return {"ok": not issues, "length": len(value), "issues": issues}
+
+    @classmethod
+    def resolve_seo_title(
+        cls,
+        stored_title: str,
+        product_name: str,
+        category_name: str = None,
+    ) -> str:
+        """The title actually served: the stored one only if it satisfies the contract.
+
+        A stored ``seoTitle`` short-circuits ``generate_seo_title`` and therefore
+        never received the brand suffix. Validating here is what stops a stored
+        title from bypassing the builder: an out-of-band or brand-less title is
+        replaced by the generated one, which complies by construction.
+        """
+        if stored_title:
+            verdict = cls.validate_seo_title(stored_title)
+            if verdict["ok"]:
+                return stored_title.strip()
+            logger.info(
+                "seo_title_contract_rejected",
+                extra={"issues": verdict["issues"], "length": verdict["length"]},
+            )
+        return cls.generate_seo_title(product_name, category_name)
+
+    @classmethod
+    def validate_seo_content(cls, content: str) -> dict:
+        """Check a content block against the contract.
+
+        Returns ``{"ok", "wordCount", "h1", "h2Count", "issues"}``.
+        """
+        text = content or ""
+        word_count = cls.count_seo_content_words(text)
+        h2_count = len(re.findall(r"^## .+$", text, re.MULTILINE))
+        has_h1 = bool(re.search(r"^# .+$", text, re.MULTILINE))
+        issues = []
+        if not text.strip():
+            issues.append("empty")
+        else:
+            if word_count < cls.SEO_CONTENT_WORD_MIN:
+                issues.append(f"{word_count} words, under {cls.SEO_CONTENT_WORD_MIN}")
+            if word_count > cls.SEO_CONTENT_WORD_MAX:
+                issues.append(f"{word_count} words, over {cls.SEO_CONTENT_WORD_MAX}")
+            if not has_h1:
+                issues.append("no H1")
+            if h2_count < 2:
+                issues.append(f"only {h2_count} H2 sections")
+        return {
+            "ok": not issues,
+            "wordCount": word_count,
+            "h1": has_h1,
+            "h2Count": h2_count,
+            "issues": issues,
+        }
+
+    @classmethod
+    def _assemble_within_contract(cls, sections, drop_marks) -> str:
+        """Join ``sections``, dropping optional ones until the block fits.
+
+        ``drop_marks`` holds ``(index_in_sections, drop_priority)`` for every
+        section that may be removed. The lowest priority goes first. Sections
+        not marked (H1, introduction, specifications, applications, FAQ) are
+        never dropped, so the block keeps its required structure whatever the
+        length pressure.
+        """
+        kept = list(sections)
+        removed = set()
+        limit = cls.SEO_CONTENT_WORD_MAX
+
+        if cls.count_seo_content_words("\n\n".join(kept)) > limit:
+            for index, _priority in sorted(drop_marks, key=lambda mark: (mark[1], -mark[0])):
+                removed.add(index)
+                if cls.count_seo_content_words(
+                    "\n\n".join(s for i, s in enumerate(kept) if i not in removed)
+                ) <= limit:
+                    break
+
+        final = [s for i, s in enumerate(kept) if i not in removed]
+        return "\n\n".join(final)
+
     # ==================== PER-PRODUCT META DESCRIPTION (B5) ====================
 
     @classmethod
@@ -620,7 +764,12 @@ class SEOService:
         avg_delivery_days: int = None
     ) -> str:
         """
-        Generate 500-900 word structured SEO content block.
+        Generate a structured SEO content block.
+
+        Length is bounded by ``SEO_CONTENT_WORD_MIN``..``SEO_CONTENT_WORD_MAX``
+        (300-700 today). Optional sections are dropped, in a fixed priority
+        order, until the block fits — the H1, introduction, specifications,
+        applications, "why choose" and FAQ are never dropped.
         
         Structure:
         H1: {Product Name} Suppliers in India
@@ -640,6 +789,15 @@ class SEOService:
         year = datetime.now(timezone.utc).year
         
         sections = []
+        # (index in `sections`, drop priority). Optional sections are dropped in
+        # ascending priority when the block exceeds SEO_CONTENT_WORD_MAX. The H1,
+        # introduction, specifications, applications, "why choose" and FAQ are
+        # never listed here, so the required structure survives any trim.
+        drop_marks = []
+
+        def _append_optional(text: str, priority: int) -> None:
+            sections.append(text)
+            drop_marks.append((len(sections) - 1, priority))
         
         # ===== H1 =====
         sections.append(f"# {clean_name} Suppliers in India — Manufacturers & Dealers ({year})")
@@ -733,7 +891,7 @@ Sellers also serve nearby regions for quick dispatch — state capital buyers of
 
 Used for {use_case_prose}. Selecting the right spec for each end-use — not just the lowest-priced SKU — directly affects uptime, safety, and total cost of ownership."""
 
-        sections.append(variant_block.strip())
+        _append_optional(variant_block.strip(), 10)
         
         # ===== H2: Types & Variants =====
         type_variants = cls._generate_type_variants(clean_name, category_key)
@@ -745,7 +903,7 @@ Industrial {clean_name} is available in several variants to meet diverse require
 {type_variants}
 
 Each variant serves specific industrial needs. Contact our suppliers to find the right type of {clean_name} for your application."""
-            sections.append(types_section.strip())
+            _append_optional(types_section.strip(), 20)
         
         # ===== H2: Specifications =====
         if specifications and len(specifications) > 0:
@@ -788,7 +946,7 @@ Here is a real-time snapshot of the {clean_name} market on {cls.SITE_NAME}:
 {bullet_lines}
 
 These figures are updated as new suppliers join and pricing changes. Check the product page for the latest data."""
-            sections.append(market_section.strip())
+            _append_optional(market_section.strip(), 30)
         
         # ===== H2: Real Use Cases (category-specific, not generic) =====
         real_apps = applications[:5]
@@ -812,7 +970,7 @@ Each of these end-uses carries different spec requirements (grade, tolerance, ce
 {buyer_bullets}
 
 Whether you order a single piece for a repair or a full truckload for a site, our sellers handle both — with transparent MOQ, unit pricing, and GST-compliant invoicing on every transaction."""
-        sections.append(who_section.strip())
+        _append_optional(who_section.strip(), 40)
         
         # ===== H2: Buying Guide =====
         buying_section = f"""## How to Buy {clean_name} at Best Price
@@ -826,7 +984,7 @@ Follow these steps to source {clean_name} efficiently through {cls.SITE_NAME}:
 5. **Negotiate & Order**: Negotiate pricing for bulk orders and confirm delivery terms
 
 Buying directly from manufacturers on {cls.SITE_NAME} can save 10-30% compared to traditional distribution channels. Our platform ensures price transparency and eliminates middlemen."""
-        sections.append(buying_section.strip())
+        _append_optional(buying_section.strip(), 45)
         
         # ===== H2: Available Cities =====
         # Per-city H3 sections boost "{product} in {city}" query rankings.
@@ -878,7 +1036,7 @@ gives you faster delivery, easier returns, and on-site technical support.
 {other_cities_line}
 
 Our network spans all major industrial hubs, ensuring quick delivery and local support for your procurement needs."""
-        sections.append(city_section.strip())
+        _append_optional(city_section.strip(), 50)
         
         # ===== H2: Why Choose UdyogConnect =====
         why_section = f"""## Why Choose {cls.SITE_NAME} for {clean_name}?
@@ -899,7 +1057,7 @@ Start sourcing {clean_name} today and get competitive quotes from suppliers acro
         faq_section = cls._generate_faq_content(clean_name, category_name, seller_count, min_price)
         sections.append(faq_section)
         
-        return "\n\n".join(sections)
+        return cls._assemble_within_contract(sections, drop_marks)
 
     @classmethod
     def generate_programmatic_content(
@@ -1633,11 +1791,12 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         Returns True if SEO is missing, weak, outdated version.
         Does NOT overwrite manually edited SEO (if marked).
 
-        v5 thresholds:
+        v5 thresholds (all read from the one contract, never restated):
           - seoVersion < SEO_VERSION
-          - OR title length < 50
+          - OR title outside SEO_TITLE_MIN_LEN..SEO_TITLE_MAX_LEN (or missing a
+            required substring)
           - OR description missing / < 120
-          - OR content word count < 600
+          - OR content word count < SEO_CONTENT_WORD_MIN
           - OR missing FAQ block
           - OR slug missing
         """
@@ -1655,13 +1814,13 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         seo_content = product.get("seoContent") or ""
         slug = product.get("slug") or ""
 
-        if not seo_title or len(seo_title) < 50:
+        if cls.title_needs_regeneration(seo_title):
             return True
         if not seo_desc or len(seo_desc) < 120:
             return True
         if not seo_content:
             return True
-        if len(seo_content.split()) < 600:
+        if cls.count_seo_content_words(seo_content) < cls.SEO_CONTENT_WORD_MIN:
             return True
         if "frequently asked" not in seo_content.lower() and "faq" not in seo_content.lower():
             return True

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 from bson import ObjectId
 
+from services import publication_decision as pd
 from services import seo_refresh_queue as q
 from services.publication_eligibility import publicly_listed_product_ids
 
@@ -76,108 +77,57 @@ async def dry_run_report(db) -> Dict[str, Any]:
     }
 
 
-# Reason codes, in the order the publication policy evaluates them. Each product is
-# counted under its FIRST failing gate, so the reason counts sum to the total.
-REASON_PRODUCT_DELETED_OR_INACTIVE = "productDeletedOrInactive"
-REASON_SEO_NOT_APPROVED = "seoNotApproved"
-REASON_NO_ACTIVE_LISTING = "noActiveListing"
-REASON_SELLER_MISSING = "sellerMissing"
-REASON_GST_NOT_VERIFIED = "gstNotVerified"
-REASON_SELLER_STATUS_NOT_PUBLISHABLE = "sellerStatusNotPublishable"
-REASON_SELLER_BLOCKED = "sellerBlocked"
-REASON_PUBLISHABLE = "publishable"
+# Reason codes come from the single decision module (services.publication_decision),
+# so a code means exactly the same thing here and in the admin publication-health
+# endpoint. Each product is counted under its FIRST failing gate, so the reason
+# counts sum to the total.
+REASON_PRODUCT_DELETED_OR_INACTIVE = pd.REASON_PRODUCT_DELETED_OR_INACTIVE
+REASON_SEO_NOT_APPROVED = pd.REASON_SEO_NOT_APPROVED
+REASON_SEO_APPROVAL_UNBOUND = pd.REASON_SEO_APPROVAL_UNBOUND
+REASON_SEO_APPROVAL_OUTDATED = pd.REASON_SEO_APPROVAL_OUTDATED
+REASON_NO_ACTIVE_LISTING = pd.REASON_NO_ACTIVE_LISTING
+REASON_SELLER_MISSING = pd.REASON_SELLER_MISSING
+REASON_GST_NOT_VERIFIED = pd.REASON_GST_NOT_VERIFIED
+REASON_SELLER_STATUS_NOT_PUBLISHABLE = pd.REASON_SELLER_STATUS_NOT_PUBLISHABLE
+REASON_SELLER_BLOCKED = pd.REASON_SELLER_BLOCKED
+REASON_PUBLISHABLE = pd.REASON_PUBLISHABLE
+
+# Codes this histogram reports. Derived from the decision module so a new reason
+# is counted (not crashed on) without a second list to maintain. The category
+# gate is excluded here and reported separately by the category gate.
+HISTOGRAM_REASONS = tuple(
+    r for r in pd.EXCLUSION_REASONS if r != pd.REASON_CATEGORY_VERSION_STALE
+)
 
 
 async def publication_ineligibility_reasons(db, page_size: int = 500) -> Dict[str, int]:
     """Count products by first failing publication gate. READ-ONLY.
 
-    Reuses the central predicates in ``publication_eligibility`` so the reasons cannot
-    drift from the policy. Only ``find`` is used; nothing is written. Category-version
-    is excluded here (it is reported separately by the category gate).
+    Walks ``publication_decision.iter_decisions``: the product projection, the
+    listings and the sellers all come from the canonical loader, so this count
+    cannot disagree with the gate about the inputs. (It used to keep its own
+    projection, which after the approval-binding gate was added omitted the
+    binding fields and counted every APPROVED product as unbound.)
+
+    Category-version is excluded here (reported separately by the category gate).
     """
-    from services import publication_eligibility as pe
+    counts: Dict[str, int] = {reason: 0 for reason in HISTOGRAM_REASONS}
+    counts[REASON_PUBLISHABLE] = 0
 
-    counts: Dict[str, int] = {
-        REASON_PRODUCT_DELETED_OR_INACTIVE: 0,
-        REASON_SEO_NOT_APPROVED: 0,
-        REASON_NO_ACTIVE_LISTING: 0,
-        REASON_SELLER_MISSING: 0,
-        REASON_GST_NOT_VERIFIED: 0,
-        REASON_SELLER_STATUS_NOT_PUBLISHABLE: 0,
-        REASON_SELLER_BLOCKED: 0,
-        REASON_PUBLISHABLE: 0,
-    }
-
-    # Bounded keyset pagination over products. Each page loads only its own listings and
-    # the sellers those listings name, so memory is O(page), not O(catalogue).
-    last_id = None
-    while True:
-        query: Dict[str, Any] = {} if last_id is None else {"_id": {"$gt": last_id}}
-        page = await db.products.find(
-            query, {"isActive": 1, "isDeleted": 1, "deletedAt": 1, "seoValidationStatus": 1}
-        ).sort("_id", 1).limit(page_size).to_list(page_size)
-        if not page:
-            break
-        last_id = page[-1]["_id"]
-
-        listings_by_product: Dict[Any, list] = {}
-        seller_ids = set()
-        async for listing in db.sellerListings.find(
-            {"productId": {"$in": [p["_id"] for p in page]}},
-            {"productId": 1, "sellerId": 1, "status": 1, "isActive": 1},
-        ):
-            listings_by_product.setdefault(listing["productId"], []).append(listing)
-            if listing.get("sellerId") is not None:
-                seller_ids.add(listing["sellerId"])
-
-        sellers_by_id: Dict[Any, Dict[str, Any]] = {}
-        if seller_ids:
-            async for seller in db.users.find(
-                {"_id": {"$in": list(seller_ids)}},
-                {"gst": 1, "sellerStatus": 1, "status": 1, "isBanned": 1, "isSuspended": 1},
-            ):
-                sellers_by_id[seller["_id"]] = seller
-
-        for product in page:
-            counts[_classify_product_reason(product, listings_by_product.get(product["_id"], []),
-                                            sellers_by_id, pe)] += 1
+    async for decisions in pd.iter_decisions(
+        db, page_size=page_size, include_category_version=False
+    ):
+        for decision in decisions.values():
+            counts[decision.primary_reason] += 1
 
     return counts
 
 
-# Deterministic precedence among a product's failing active listings. The lowest rank wins
-# when no listing is publishable. Publishable always wins over every failure.
-_FAILURE_PRECEDENCE = (
-    REASON_SELLER_MISSING,
-    REASON_GST_NOT_VERIFIED,
-    REASON_SELLER_BLOCKED,
-    REASON_SELLER_STATUS_NOT_PUBLISHABLE,
-)
-
-
-def _classify_product_reason(product, listings, sellers_by_id, pe) -> str:
-    if product.get("isActive") is False or product.get("isDeleted") is True or product.get("deletedAt") is not None:
-        return REASON_PRODUCT_DELETED_OR_INACTIVE
-    if product.get("seoValidationStatus") != pe.SEO_APPROVED:
-        return REASON_SEO_NOT_APPROVED
-    active = [l for l in listings if l.get("status") == "active" and l.get("isActive") is True]
-    if not active:
-        return REASON_NO_ACTIVE_LISTING
-    failures = set()
-    for listing in active:
-        seller = sellers_by_id.get(listing.get("sellerId"))
-        if pe.seller_is_publishable(seller):
-            return REASON_PUBLISHABLE
-        if seller is None:
-            failures.add(REASON_SELLER_MISSING)
-        elif not pe.seller_gst_is_verified(seller):
-            failures.add(REASON_GST_NOT_VERIFIED)
-        elif seller.get("status") in pe.BLOCKED_SELLER_STATUSES or seller.get("isBanned") is True or seller.get("isSuspended") is True:
-            failures.add(REASON_SELLER_BLOCKED)
-        else:
-            failures.add(REASON_SELLER_STATUS_NOT_PUBLISHABLE)
-    # Order-independent: the same listings always yield the same reason.
-    return next(r for r in _FAILURE_PRECEDENCE if r in failures)
+# Deterministic precedence among a product's failing active listings lives in
+# services.publication_decision (``EXCLUSION_REASONS``), together with the
+# reason codes, so the histogram and every other reader share one ordering.
+# ``Decision.primary_reason`` is that ordering; this module keeps no copy of the
+# classification any more.
 
 
 async def _load_cursor(db) -> Optional[ObjectId]:

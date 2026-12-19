@@ -136,7 +136,10 @@ def test_product_persisted_but_queue_failure_stays_hidden():
 
         stored = await db.products.find_one({"_id": pid})
         assert stored is not None, "product must be persisted"
-        assert not product_is_publicly_visible(stored)
+        # A queue outage leaves the SEO state PENDING. That is SEO bookkeeping only: it
+        # must not hide the product, and the product record must still be visible.
+        assert stored["seoValidationStatus"] == SEO_STATUS_PENDING
+        assert product_is_publicly_visible(stored) is True
         return stored["seoValidationStatus"]
 
     assert _run(_with_db(scenario)) == SEO_STATUS_PENDING
@@ -179,8 +182,10 @@ def test_stale_worker_cannot_restore_approved_after_newer_source_update():
             restore()
         stored = await db.products.find_one({"_id": pid})
         assert state["fired"] is True
+        # The stale generation must not leave an APPROVED stamp ...
         assert stored["seoValidationStatus"] != SEO_STATUS_APPROVED
-        assert not product_is_publicly_visible(stored)
+        # ... and, with the approved policy, the product stays publicly visible anyway.
+        assert product_is_publicly_visible(stored) is True
         # The rerun regenerates from the CURRENT (renamed) source.
         await _run_job(db, pid)
         final = await db.products.find_one({"_id": pid})

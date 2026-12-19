@@ -120,9 +120,16 @@ def seo_revocation_update(update_data: Dict[str, Any], pending_status: str) -> D
     """Extra ``$set`` fields that revoke a stored approval for this write.
 
     Returns {} when the write does not touch SEO source. Otherwise returns the
-    PENDING status and cleared errors. Used by the admin product update route so
-    the revocation rule lives in one place and can be tested directly.
+    PENDING status, cleared errors and a cleared approval binding, so the next
+    publication check cannot read the old approval as covering the new text. Used
+    by the admin product update route so the revocation rule lives in one place
+    and can be tested directly.
     """
     if not (touches_seo_source(update_data) or "name" in update_data):
         return {}
-    return {"seoValidationStatus": pending_status, "seoValidationErrors": []}
+    return {
+        "seoValidationStatus": pending_status,
+        "seoValidationErrors": [],
+        # Approval-to-content binding: cleared with the status.
+        "seoValidatedContentVersion": None,
+    }

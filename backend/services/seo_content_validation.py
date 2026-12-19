@@ -33,14 +33,27 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from services.seo_service import SEOService
+
 SEO_STATUS_PENDING = "PENDING"
 SEO_STATUS_APPROVED = "APPROVED"
 SEO_STATUS_REJECTED = "REJECTED"
 SEO_STATUSES = (SEO_STATUS_PENDING, SEO_STATUS_APPROVED, SEO_STATUS_REJECTED)
 
-TITLE_MIN, TITLE_MAX = 50, 70
+# Length bounds have exactly one owner: SEOService. The word contract was already
+# imported below; the title bounds used to be restated here as 50-70 while the
+# serving path enforced 30-70, so the two stages could disagree about the same
+# stored title. Approve and serve must never differ.
+TITLE_MIN = SEOService.SEO_TITLE_MIN_LEN
+TITLE_MAX = SEOService.SEO_TITLE_MAX_LEN
 DESCRIPTION_MIN, DESCRIPTION_MAX = 120, 170
-CONTENT_MIN_WORDS = 600
+
+# The word-count contract has exactly one owner: SEOService.SEO_CONTENT_WORD_MIN/MAX.
+# It is imported, never restated. This module used to declare its own floor of 600
+# while the generator trims to 300-700 and emits ~540-590 words, so every
+# generated block was REJECTED by the approval gate the worker itself consults.
+CONTENT_MIN_WORDS = SEOService.SEO_CONTENT_WORD_MIN
+CONTENT_MAX_WORDS = SEOService.SEO_CONTENT_WORD_MAX
 PLACEHOLDER_NAMES = {"", "test", "untitled", "product", "n/a", "na", "-"}
 
 
@@ -101,8 +114,11 @@ def validate_product_seo(
     if not content:
         errors.append("seo content missing")
     else:
-        if len(content.split()) < CONTENT_MIN_WORDS:
+        words = len(content.split())
+        if words < CONTENT_MIN_WORDS:
             errors.append(f"seo content shorter than {CONTENT_MIN_WORDS} words")
+        elif words > CONTENT_MAX_WORDS:
+            errors.append(f"seo content longer than {CONTENT_MAX_WORDS} words")
         lowered = content.lower()
         if "frequently asked" not in lowered and "faq" not in lowered:
             errors.append("seo content has no FAQ block")

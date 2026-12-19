@@ -42,8 +42,12 @@ def test_public_seller_catalog_requires_active_listing():
 
 
 def test_public_seller_catalog_gates_seller_at_route_level():
+    """The storefront gate is the public predicate (gst.verified), not authorization."""
     src = open(os.path.join(_BACKEND, "routers", "seller_catalog_router.py"), encoding="utf-8").read()
-    assert "seller_is_publishable(seller)" in src
+    assert "seller_is_publicly_visible(seller)" in src
+    assert "seller_is_publishable(seller)" not in src, (
+        "governance flags must not gate the public storefront"
+    )
     assert "Seller not found" in src
 
 
@@ -51,14 +55,18 @@ def test_public_seller_catalog_gates_seller_at_route_level():
 
 def test_city_eligibility_uses_central_publication_predicates():
     src = open(os.path.join(_BACKEND, "services", "city_seo_service.py"), encoding="utf-8").read()
-    assert "PUBLISHABLE_SELLER_STATUSES" in src
     assert "publishable_seller_match" in src
+    # The seller rule comes ONLY from the central helper. A local pre-filter on the
+    # same fields would drift from the policy (and was removed in P0).
+    assert 'seller.accountStatus' not in src
+    assert 'seller.sellerStatus' not in src
 
 
 def test_city_page_product_lookup_is_publicly_visible_only():
     src = open(os.path.join(_BACKEND, "services", "city_seo_service.py"), encoding="utf-8").read()
     assert "with_product_visibility" in src
-    assert "product_is_category_current" in src
+    # The category SEO version is not a public visibility condition.
+    assert "product_is_category_current" not in src
 
 
 def test_city_page_returns_none_without_eligible_supply():
@@ -83,8 +91,29 @@ def test_seller_listings_are_owner_scoped():
 
 def test_seller_listings_require_verified_seller_auth():
     body = _route_source_of_get_my_listings()
-    # The handler's own signature must depend on the verified-seller guard.
+    # The handler's own signature must depend on a seller-side admission guard.
+    #
+    # `require_verified_seller` admits an employee only via `manage_listings` or
+    # `manage_inventory` - both the inventory **edit** bit - which made seller
+    # reads demand write authority. Reads now use `require_seller_account`, which
+    # keeps every gate that dependency applies (role, employee lifecycle, employer
+    # eligibility, deleted account) and drops only the permission clause, because
+    # the route then asks `_resolve_actor_scope` for `view_listings`. The intent of
+    # this test - no unauthenticated or non-seller access - is unchanged; writers
+    # still use `require_verified_seller` (pinned separately below).
+    assert "seller: dict = Depends(require_seller_account)" in body
+    assert "_resolve_actor_scope(seller, \"view_listings\")" in body
+
+
+def test_seller_writes_still_require_verified_seller_admission():
+    """The write admission bar is unchanged: publishing still uses the
+    permission-gated `require_verified_seller` dependency."""
+    src = open(os.path.join(_BACKEND, "seller_products.py"), encoding="utf-8").read()
+    start = src.index("async def publish_listing(")
+    end = src.index("@router.", start + 1)
+    body = src[start:end]
     assert "seller: dict = Depends(require_verified_seller)" in body
+    assert "_resolve_actor_scope(seller, \"manage_listings\")" in body
 
 
 def test_seller_listings_do_not_apply_public_product_visibility():

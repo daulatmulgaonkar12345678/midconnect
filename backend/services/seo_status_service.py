@@ -29,7 +29,6 @@ from typing import Any, Dict, List, Optional
 
 from services import publication_eligibility as policy
 from services import seo_refresh_queue as q
-from services.seo_category_events import _version_or_none, category_gate_enabled
 
 STATE_PENDING = "PENDING"
 STATE_PROCESSING = "PROCESSING"
@@ -115,15 +114,20 @@ def derive_seo_state(
 def category_mismatch(product: Dict[str, Any], category: Optional[Dict[str, Any]]) -> Optional[bool]:
     """True when the SEO was generated against a different category version.
 
-    None when the gate is disabled or there is no category to compare with.
+    OPERATIONAL REPORTING ONLY. The category's SEO version is not a visibility
+    condition: a mismatch never hides a published product and is never returned
+    as a publication blocker. Kept so the admin view can still show SEO
+    freshness against the category.
     """
-    if not category_gate_enabled():
-        return None
+    from services.seo_category_events import _version_or_none
+
     if category is None:
-        return True
+        return None
     stamped = _version_or_none(product.get("seoCategoryVersion"))
     current = _version_or_none(category.get("seoVersion"))
-    return not (stamped is not None and current is not None and stamped == current)
+    if stamped is None or current is None:
+        return None
+    return stamped != current
 
 
 def publication_blockers(
@@ -132,21 +136,22 @@ def publication_blockers(
     seller: Optional[Dict[str, Any]],
     category: Optional[Dict[str, Any]],
 ) -> List[Dict[str, str]]:
-    """Explain each independent reason a product is not publicly visible.
+    """Explain each reason a product is not publicly visible.
 
-    Each blocker names one policy area so the seller sees all of them, not just
-    the first. Built from the same predicates the public paths use.
+    Only the two approved business conditions produce a blocker:
+
+      * LISTING - the product has no listing, or the listing is not
+        ``status == "active"`` with ``isActive == True``;
+      * GST - the listing's seller does not exist or ``users.gst.verified`` is
+        not the Boolean true.
+
+    Product lifecycle (deactivated/deleted), SEO status, validation and
+    freshness, the category's active flag and SEO version, and every seller
+    governance / approval / account / role / subscription field are deliberately
+    absent: they never hide a published product, so reporting them as blockers
+    would be wrong. ``category`` is accepted for call-site compatibility.
     """
     blockers: List[Dict[str, str]] = []
-
-    if product.get("isActive") is False or product.get("isDeleted") is True or product.get("deletedAt") is not None:
-        blockers.append({"area": "PRODUCT", "message": "The product is deactivated or deleted."})
-
-    if product.get("seoValidationStatus") != policy.SEO_APPROVED:
-        blockers.append({"area": "SEO", "message": "SEO content is not approved yet."})
-
-    if category_mismatch(product, category):
-        blockers.append({"area": "CATEGORY", "message": "SEO must be regenerated for the current category version."})
 
     if listing is None:
         blockers.append({"area": "LISTING", "message": "You have no listing for this product."})
@@ -155,9 +160,6 @@ def publication_blockers(
             blockers.append({"area": "LISTING", "message": "Your listing is not active."})
         if seller is None or not policy.seller_gst_is_verified(seller):
             blockers.append({"area": "GST", "message": "Your GST registration is not verified."})
-        elif (seller.get("sellerStatus") in policy.BLOCKED_SELLER_STATUSES
-              or seller.get("isBanned") is True or seller.get("isSuspended") is True):
-            blockers.append({"area": "SELLER", "message": "Your seller account is restricted."})
 
     return blockers
 
@@ -173,15 +175,12 @@ def seller_view(
     stale = source_changed(product, (category or {}).get("name"))
     state = derive_seo_state(product, job, stale_source=stale)
     blockers = publication_blockers(product, listing, seller, category)
-    seo_approved = product.get("seoValidationStatus") == policy.SEO_APPROVED
     eligible = not blockers
 
     if eligible:
         explanation = "Your product is publicly visible."
-    elif seo_approved:
-        explanation = "SEO is approved, but the product is still hidden for other reasons listed below."
     else:
-        explanation = "The product is hidden until SEO is approved and the other checks below pass."
+        explanation = "Your product is hidden until the active listing and GST checks below pass."
 
     return {
         "productId": str(product["_id"]),
@@ -205,6 +204,8 @@ def admin_view(
     category: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Operational detail for administrators. Still no stack traces or secrets."""
+    from services.seo_category_events import _version_or_none
+
     stale = source_changed(product, (category or {}).get("name"))
     state = derive_seo_state(product, job, stale_source=stale)
     return {

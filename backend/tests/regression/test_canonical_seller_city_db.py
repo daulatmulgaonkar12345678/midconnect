@@ -104,10 +104,11 @@ db_only = pytest.mark.skipif(
 def _seller(sid, *, profile_city=None, top_city=None, profile=True):
     doc = {
         "_id": sid, "email": f"{sid}@city.invalid", "roles": ["seller"],
-        "accountStatus": "active", "sellerStatus": "active", "isActive": True,
-        "gst": {"verified": True, "status": "verified"},
+        "status": "active", "accountStatus": "active", "sellerStatus": "active",
+        "isActive": True,
+        "gst": {"number": "27ABCDE1234F1Z5", "verified": True, "status": "verified"},
         "profile": {"businessName": f"Biz {sid}"},
-    }
+        "canLogin": True, "profileComplete": True, "isEmailVerified": True}
     if profile_city is not None:
         doc["profile"]["city"] = profile_city
     if top_city is not None:
@@ -134,7 +135,7 @@ def test_pune_cities_discovery_and_page_with_top_level_only_seller():
         _seller(s_conflict, profile_city="Mumbai", top_city="Pune"),  # profile wins -> Mumbai
     ]
     product = {"_id": product_id, "name": "VFD", "slug": slug, "isActive": True,
-               "seoValidationStatus": "APPROVED", "isDeleted": False, "deletedAt": None,
+               "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "isDeleted": False, "deletedAt": None,
                "description": "vfd", "specifications": {}}
     listings = [
         {"_id": ObjectId(), "productId": product_id, "sellerId": s["_id"], "status": "active",

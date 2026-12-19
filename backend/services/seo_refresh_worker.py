@@ -39,6 +39,7 @@ from bson import ObjectId
 from services import seo_cache_invalidation
 from services import seo_refresh_queue as q
 from services.seo_content_validation import (
+    SEO_STATUS_APPROVED,
     content_version,
     validate_product_seo,
 )
@@ -172,12 +173,20 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
         seo_content=stored["seo_content"],
         duplicate_of=duplicate_of,
     )
+    content_ver = content_version(
+        stored["seo_title"], stored["seo_description"], stored["seo_content"]
+    )
     validation = {
         "seoValidationStatus": validation_status,
         "seoValidationErrors": validation_errors,
         "seoValidatedAt": snapshot_at,
-        "seoContentVersion": content_version(
-            stored["seo_title"], stored["seo_description"], stored["seo_content"]
+        "seoContentVersion": content_ver,
+        # The approval binds to the exact text it validated. Written in the SAME
+        # conditional update as the status, so a stored APPROVED always names the
+        # stored text. Cleared whenever the text is not approved: publication must
+        # never fall back to an earlier approval of different text.
+        "seoValidatedContentVersion": (
+            content_ver if validation_status == SEO_STATUS_APPROVED else None
         ),
     }
 

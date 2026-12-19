@@ -56,23 +56,28 @@ class Seed:
 
     def docs(self):
         users = [
-            {"_id": self.seller_ok, "role": "seller", "tag": self.tag,
+            {"_id": self.seller_ok, "roles": ["seller"], "tag": self.tag,
              "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
-             "gst": {"verified": True},
-             "profile": {"city": "Pune", "businessName": "Alpha Works"}},
-            {"_id": self.seller_banned, "role": "seller", "tag": self.tag,
+             "status": "active",
+             "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
+             "profile": {"city": "Pune", "businessName": "Alpha Works"}, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True},
+            # Genuinely blocked supply: a governance block (conditions 12-14) and a
+            # non-active account status. ``sellerStatus`` alone would not exclude.
+            {"_id": self.seller_banned, "roles": ["seller"], "tag": self.tag,
              "isActive": True, "accountStatus": "active", "sellerStatus": "banned",
-             "profile": {"city": "Pune", "businessName": "Banned Co"}},
-            {"_id": self.seller_deleted, "role": "seller", "tag": self.tag,
+             "status": "suspended", "isBanned": True, "isSuspended": True,
+             "gst": {"number": "27AAAAA0000A1Z6", "status": "verified", "verified": True},
+             "profile": {"city": "Pune", "businessName": "Banned Co"}, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True},
+            {"_id": self.seller_deleted, "roles": ["seller"], "tag": self.tag,
              "isActive": True, "accountStatus": "deleted", "sellerStatus": "approved",
-             "profile": {"city": "Pune", "businessName": "Deleted Co"}},
+             "profile": {"city": "Pune", "businessName": "Deleted Co"}, "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True},
         ]
         products = [
             {"_id": self.product_p, "tag": self.tag, "name": "F2 Widget",
-             "slug": self.slug_p, "isActive": True, "seoValidationStatus": "APPROVED",
+             "slug": self.slug_p, "isActive": True, "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
              "categoryId": self.category_id, "seoCategoryVersion": 1},
             {"_id": self.product_q, "tag": self.tag, "name": "F2 Ghost",
-             "slug": self.slug_q, "isActive": True, "seoValidationStatus": "APPROVED",
+             "slug": self.slug_q, "isActive": True, "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
              "categoryId": self.category_id, "seoCategoryVersion": 1},
         ]
 
@@ -193,11 +198,12 @@ def test_two_eligible_sellers_flip_suppliers_intent_and_counts():
             seller_two = ObjectId()
             users, products, listings = seed.docs()
             users.append({
-                "_id": seller_two, "role": "seller", "tag": seed.tag,
+                "_id": seller_two, "roles": ["seller"], "tag": seed.tag,
                 "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
-                "gst": {"verified": True},
+                "status": "active",
+                "gst": {"number": "27AAAAA0000A1Z7", "status": "verified", "verified": True},
                 "profile": {"city": "Pune", "businessName": "Beta Traders"},
-            })
+                "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True})
             listings.append({
                 "_id": ObjectId(), "tag": seed.tag, "productId": seed.product_p,
                 "sellerId": seller_two, "status": "active", "isActive": True,

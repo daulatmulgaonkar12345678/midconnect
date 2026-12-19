@@ -31,8 +31,26 @@ import logging
 from typing import Optional, Dict, Any, List, Tuple
 from bson import ObjectId
 
+from services.publication_eligibility import PRODUCT_VISIBILITY_PROJECTION
+
 logger = logging.getLogger("slug_resolver_service")
 
+
+# The publication gate reads the approval-binding fields, so a projection that
+# omits them makes every product look "unbound" and 404. The field set is
+# declared once, in the policy module, and imported here.
+
+# Fields /api/enterprise/resolve/category/{slug} publishes. The resolver used to
+# project only _id/name/slug, so the endpoint returned seoTitle/seoDescription as
+# null for every category even when they were stored. Declared once and used by
+# every lookup below.
+CATEGORY_RESOLVER_PROJECTION: Dict[str, int] = {
+    "_id": 1,
+    "name": 1,
+    "slug": 1,
+    "seoTitle": 1,
+    "seoDescription": 1,
+}
 
 class SlugResolverService:
     """
@@ -148,7 +166,7 @@ class SlugResolverService:
         # === Priority 1: Exact slug match ===
         exact_match = await self.db.products.find_one(
             {"slug": decoded},
-            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
+            {**PRODUCT_VISIBILITY_PROJECTION}
         )
         if exact_match:
             return exact_match, False, exact_match.get("slug"), [exact_match]
@@ -159,7 +177,7 @@ class SlugResolverService:
         if decoded != decoded.lower():
             normalized_match = await self.db.products.find_one(
                 {"slug": {"$regex": "^" + re.escape(decoded) + "$", "$options": "i"}},
-                {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
+                {**PRODUCT_VISIBILITY_PROJECTION}
             )
             if normalized_match:
                 canonical = normalized_match.get("slug")
@@ -171,7 +189,7 @@ class SlugResolverService:
                 oid = ObjectId(decoded)
                 oid_match = await self.db.products.find_one(
                     {"_id": oid},
-                    {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
+                    {**PRODUCT_VISIBILITY_PROJECTION}
                 )
                 if oid_match:
                     canonical = oid_match.get("slug")
@@ -185,7 +203,7 @@ class SlugResolverService:
                 {"legacySlugs": decoded},
                 {"legacyIds": decoded}
             ]},
-            {"_id": 1, "name": 1, "slug": 1, "seoTitle": 1, "seoDescription": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1}
+            {**PRODUCT_VISIBILITY_PROJECTION}
         )
         if legacy_match:
             canonical = legacy_match.get("slug")
@@ -230,7 +248,7 @@ class SlugResolverService:
         # === Exact slug match ===
         exact = await self.db.categories.find_one(
             {"slug": decoded},
-            {"_id": 1, "name": 1, "slug": 1}
+            CATEGORY_RESOLVER_PROJECTION
         )
         if exact:
             return exact, False, exact.get("slug")
@@ -241,7 +259,7 @@ class SlugResolverService:
         if decoded != decoded.lower():
             normalized = await self.db.categories.find_one(
                 {"slug": {"$regex": "^" + re.escape(decoded) + "$", "$options": "i"}},
-                {"_id": 1, "name": 1, "slug": 1}
+                CATEGORY_RESOLVER_PROJECTION
             )
             if normalized:
                 return normalized, True, normalized.get("slug")
@@ -252,7 +270,7 @@ class SlugResolverService:
                 oid = ObjectId(decoded)
                 oid_match = await self.db.categories.find_one(
                     {"_id": oid},
-                    {"_id": 1, "name": 1, "slug": 1}
+                    CATEGORY_RESOLVER_PROJECTION
                 )
                 if oid_match:
                     return oid_match, True, oid_match.get("slug")
@@ -265,7 +283,7 @@ class SlugResolverService:
                 {"legacySlugs": decoded},
                 {"legacyIds": decoded}
             ]},
-            {"_id": 1, "name": 1, "slug": 1}
+            CATEGORY_RESOLVER_PROJECTION
         )
         if legacy:
             return legacy, True, legacy.get("slug")

@@ -37,14 +37,34 @@ def resolve_seller_city(seller: Optional[Dict[str, Any]]) -> str:
     return normalize_city(seller.get("city"))
 
 
+def normalized_text_expr(path: str) -> Dict[str, Any]:
+    """Aggregation expression: ``path`` as a trimmed, lowercased string.
+
+    Robust against values that are not strings, which would otherwise raise a
+    server-side error inside ``$trim``/``$toLower`` and fail the whole pipeline
+    (Mongo has no per-document error tolerance in an aggregation).
+
+    A non-string (number, object, array, date) becomes ``''`` so the result
+    matches ``normalize_city``/``normalize_state`` exactly: only a genuine
+    string can name a location. ``$convert`` with ``onError``/``onNull`` is the
+    safety net for the string branch (e.g. a value that fails UTF-8 conversion).
+    """
+    converted = {
+        "$convert": {"input": path, "to": "string", "onError": "", "onNull": ""}
+    }
+    string_only = {"$cond": [{"$eq": [{"$type": path}, "string"]}, converted, ""]}
+    return {"$trim": {"input": {"$toLower": string_only}}}
+
+
 def seller_city_expr(seller_path: str = "$seller") -> Dict[str, Any]:
     """Aggregation expression: normalized canonical seller city, or '' when none.
 
     profile.city (trimmed, lowercased) when non-empty; otherwise top-level city
-    (trimmed, lowercased); otherwise ''.
+    (trimmed, lowercased); otherwise ''. A non-string in either position is
+    treated as absent, so the fallback still applies.
     """
-    profile_city = {"$trim": {"input": {"$toLower": {"$ifNull": [f"{seller_path}.profile.city", ""]}}}}
-    top_city = {"$trim": {"input": {"$toLower": {"$ifNull": [f"{seller_path}.city", ""]}}}}
+    profile_city = normalized_text_expr(f"{seller_path}.profile.city")
+    top_city = normalized_text_expr(f"{seller_path}.city")
     return {"$cond": [
         {"$gt": [{"$strLenCP": profile_city}, 0]},
         profile_city,

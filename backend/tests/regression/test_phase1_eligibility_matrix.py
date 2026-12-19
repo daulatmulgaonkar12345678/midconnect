@@ -52,9 +52,9 @@ class Harness:
         # a test overrides `profile` (or omits it) to model other location states.
         # Publishable by default under the central policy: GST verified (verified flag),
         # not suspended/banned. Negative cases override these explicitly.
-        doc = {"_id": uid, "role": "seller", "tag": self.tag, "isActive": True,
+        doc = {"_id": uid, "roles": ["seller"], "tag": self.tag, "isActive": True,
                "accountStatus": "active", "sellerStatus": "active", "profile": {"city": CITY},
-               "gst": {"verified": True, "status": "verified"}, **fields}
+               "gst": {"verified": True, "status": "verified", "number": "27AAAAA0000A1Z5"}, **fields, "status": "active", "canLogin": True, "deletedAt": None, "profileComplete": True, "isEmailVerified": True}
         self.users.append(uid)
         return doc
 
@@ -69,7 +69,7 @@ class Harness:
         # the category (seoVersion 1). Negative cases override explicitly.
         cat = await self.category()
         doc = {"_id": pid, "tag": self.tag, "name": "p", "slug": slug or f"{self.tag}-prod",
-               "isActive": True, "seoValidationStatus": "APPROVED",
+               "isActive": True, "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1",
                "categoryId": cat, "seoCategoryVersion": 1, **fields}
         await self.db.products.insert_one(doc)
         self.products.append(pid)
@@ -145,7 +145,8 @@ def test_01_active_seller_numeric_price_one_seller():
     assert r["cityEligible"] and r["priceEligible"] and not r["suppliersEligible"]
 
 
-def test_02_deleted_seller_excluded():
+def test_02_deleted_seller_excluded_by_account_status():
+    """``accountStatus`` is condition 7: a deleted account is not public supply."""
     async def s(h):
         sid = await h.insert_user(accountStatus="deleted")
         p = await h.product()
@@ -153,7 +154,8 @@ def test_02_deleted_seller_excluded():
     assert _scenario(s) == []
 
 
-def test_03_inactive_seller_excluded():
+def test_03_inactive_seller_excluded_by_is_active_flag():
+    """``isActive`` is condition 8: an account that cannot log in is not public supply."""
     async def s(h):
         sid = await h.insert_user(isActive=False)
         p = await h.product()
@@ -162,9 +164,21 @@ def test_03_inactive_seller_excluded():
 
 
 @pytest.mark.parametrize("status", ["suspended", "banned"])
-def test_04_suspended_or_banned_seller_excluded(status):
+def test_04_suspended_or_banned_seller_status_not_excluded(status):
+    """users.sellerStatus governance values are NOT a public visibility condition."""
     async def s(h):
         sid = await h.insert_user(sellerStatus=status)
+        p = await h.product()
+        await h.listing(sid, p["_id"], tiers=GOOD_TIER)
+    rows = _scenario(s)
+    assert len(rows) == 1, rows
+    assert rows[0]["cityEligible"]
+
+
+def test_04b_unverified_gst_excluded():
+    """The GST condition still hides: condition 1 is required."""
+    async def s(h):
+        sid = await h.insert_user(gst={"verified": False, "status": "pending"})
         p = await h.product()
         await h.listing(sid, p["_id"], tiers=GOOD_TIER)
     assert _scenario(s) == []
@@ -178,12 +192,15 @@ def test_05_canlogin_false_alone_not_excluded():
     assert _one(_scenario(s))["cityEligible"]
 
 
-def test_06_inactive_product_excluded():
+def test_06_inactive_product_not_excluded_by_lifecycle_flag():
+    """products.isActive is NOT a public visibility condition."""
     async def s(h):
         sid = await h.insert_user()
         p = await h.product(isActive=False)
         await h.listing(sid, p["_id"], tiers=GOOD_TIER)
-    assert _scenario(s) == []
+    rows = _scenario(s)
+    assert len(rows) == 1, rows
+    assert rows[0]["cityEligible"]
 
 
 def test_07_no_valid_price_city_true_price_false():

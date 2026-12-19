@@ -1,13 +1,20 @@
 """
-SITEMAP PRODUCT SOURCE (independent of seller listings)
-=======================================================
-Product URLs in the sitemap must not depend on active seller listings.
-This service reads the `products` collection directly and applies the
-existing product visibility rules:
+SITEMAP PRODUCT SOURCE (central publication policy)
+==================================================
+Product URLs come from the central publication policy in
+`services.publication_eligibility`, not from a local copy of the rules.
 
-- isActive != false (an explicit false hides the product)
-- deletedAt is null or absent, and isDeleted is not true
-- slug is a non-empty string (the canonical slug; legacy aliases are never emitted)
+- the product record exists and is not deleted (`isDeleted` is not true,
+  `deletedAt` is null or missing)
+- at least one associated sellerListings document is status == "active" and
+  isActive == true, whose seller passes the public seller eligibility rule
+  (see `services.publication_eligibility.seller_visibility_gates`)
+- slug is a non-empty canonical string (the canonical slug; legacy aliases are
+  never emitted)
+
+Product isActive, SEO status and category state are NOT visibility
+restrictions: they must not remove a published product from the sitemap. A
+deleted product is not a URL.
 
 `/api/products` is intentionally NOT changed: it is listing-driven and has
 other consumers.
@@ -16,14 +23,14 @@ other consumers.
 from datetime import timezone
 from typing import Any, Dict, List
 
-from services.publication_eligibility import PRODUCT_VISIBLE_FILTER, publicly_listed_product_ids
+from services.publication_eligibility import product_visible_filter, publicly_listed_product_ids
 
 CANONICAL_SLUG_REGEX = r"^[a-z0-9]+(-[a-z0-9]+)*$"
 
 # Product-level publication policy comes from the single central definition.
 # Only the sitemap-specific canonical slug form is added here (not an eligibility rule).
 VISIBLE_PRODUCT_FILTER: Dict[str, Any] = {
-    **PRODUCT_VISIBLE_FILTER,
+    **product_visible_filter(),
     # Canonical slug form: lowercase letters/digits, single hyphens between parts.
     "slug": {"$type": "string", "$regex": CANONICAL_SLUG_REGEX},
 }
@@ -42,8 +49,9 @@ class SitemapProductOverflowError(RuntimeError):
 async def fetch_sitemap_products(db, max_products: int) -> List[Dict[str, Any]]:
     """Return {productSlug, lastModified} for every publicly visible product, sorted by slug.
 
-    Publication policy (services/publication_eligibility.py): the product must be
-    SEO-approved and have at least one active listing whose seller is GST-verified.
+    Publication policy (services/publication_eligibility.py): the product record
+    must exist, must not be deleted, and must have at least one active listing
+    whose seller passes the public seller eligibility rule.
     Raises SitemapProductOverflowError rather than silently truncating.
     """
     # Products with at least one active listing from a publishable seller.

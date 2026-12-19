@@ -344,18 +344,44 @@ async def recover_events(db, *, older_than_seconds: int = 60, limit: int = 100) 
     return report
 
 
-async def count_unstamped_products(db) -> Dict[str, int]:
+async def count_unstamped_products(db, *, page_size: int = 500) -> Dict[str, int]:
     """Monitoring (read-only): products whose stored category version is missing or stale.
 
     Use to decide when the gate can be enabled after a controlled refresh.
+
+    Batched: one category query per page of products instead of one per product,
+    so the health endpoint stays usable on a realistic catalogue. The per-product
+    comparison still goes through ``product_category_version_matches``, the same
+    predicate the gate uses.
     """
+    if page_size < 1:
+        raise ValueError("page_size must be >= 1")
     total = 0
     unstamped = 0
-    async for product in db.products.find({}, {"categoryId": 1, "seoCategoryVersion": 1}):
-        total += 1
-        category = None
-        if product.get("categoryId") is not None:
-            category = await db.categories.find_one({"_id": product["categoryId"]}, {"seoVersion": 1})
-        if not product_category_version_matches(product, category):
-            unstamped += 1
+    last_id = None
+    while True:
+        query: Dict[str, Any] = {} if last_id is None else {"_id": {"$gt": last_id}}
+        page = await db.products.find(
+            query, {"categoryId": 1, "seoCategoryVersion": 1}
+        ).sort("_id", 1).limit(page_size).to_list(page_size)
+        if not page:
+            break
+        last_id = page[-1]["_id"]
+
+        category_ids = {p["categoryId"] for p in page if p.get("categoryId") is not None}
+        categories_by_id: Dict[Any, Dict[str, Any]] = {}
+        if category_ids:
+            async for category in db.categories.find(
+                {"_id": {"$in": list(category_ids)}}, {"seoVersion": 1}
+            ):
+                categories_by_id[category["_id"]] = category
+
+        for product in page:
+            total += 1
+            category = (
+                categories_by_id.get(product.get("categoryId"))
+                if product.get("categoryId") is not None else None
+            )
+            if not product_category_version_matches(product, category):
+                unstamped += 1
     return {"total": total, "unstamped": unstamped}

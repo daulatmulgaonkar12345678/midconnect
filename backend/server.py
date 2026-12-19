@@ -24,6 +24,7 @@ import asyncio
 from pymongo.errors import DuplicateKeyError
 import firebase_admin
 from firebase_admin import credentials, auth as firebase_auth
+from pymongo.errors import PyMongoError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -564,20 +565,23 @@ def make_timezone_aware(dt) -> datetime:
     """
     if dt is None:
         return None
-    
-    # Handle string dates
+
+    # Handle string dates (ISO 8601, including a trailing 'Z')
     if isinstance(dt, str):
         try:
             dt = datetime.fromisoformat(dt.replace('Z', '+00:00'))
-        except:
+        except ValueError:
             return None
-    
-    # If already timezone-aware, return as-is
-    if dt.tzinfo is not None:
-        return dt
-    
-    # Make timezone-aware by assuming UTC
-    return dt.replace(tzinfo=timezone.utc)
+
+    if not isinstance(dt, datetime):
+        return None
+
+    # Naive values (as MongoDB returns them) are assumed to be UTC
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        return dt.replace(tzinfo=timezone.utc)
+
+    # Aware values are normalised to UTC
+    return dt.astimezone(timezone.utc)
 
 def get_subscription_status(subscription: dict) -> str:
     """
@@ -1083,6 +1087,12 @@ app = FastAPI(
     version="1.0.0"
 )
 
+# Admin accounts that must not hold platform-admin access even when both the
+# trusted Firebase claim and the database ``isAdmin`` flag are present.
+ADMIN_BLOCKED_ACCOUNT_STATUSES = frozenset(
+    {"suspended", "disabled", "banned", "deleted", "archived", "deactivated"}
+)
+
 # ================== CORS CONFIGURATION ==================
 #
 # CORS EXPLANATION FOR THIS APPLICATION:
@@ -1517,7 +1527,13 @@ class InitialRegisterCreate(BaseModel):
 
 
 class UserUpdate(BaseModel):
-    """SSOT: All fields use camelCase"""
+    """SSOT: All fields use camelCase
+
+    Verification state is deliberately absent: ``gstStatus``, ``gstDocument`` and
+    ``ownerName`` belong to the admin GST workflow. A GSTIN may be submitted via
+    ``gstNumber``; it is routed through ``services.gstin_service`` so a real change
+    resets verification instead of letting the seller carry it across.
+    """
     businessName: Optional[str] = None
     phone: Optional[str] = None
     city: Optional[str] = None
@@ -1528,8 +1544,6 @@ class UserUpdate(BaseModel):
     longitude: Optional[float] = None
     gstNumber: Optional[str] = None
     ownerName: Optional[str] = None
-    gstDocument: Optional[str] = None  # Base64 encoded image
-    gstStatus: Optional[Literal["pending", "verified", "rejected"]] = None
 
 class CategoryCreate(BaseModel):
     name: str
@@ -1705,6 +1719,7 @@ class ListingCreate(BaseModel):
     productId: str = Field(..., description="Product ID (references admin-created product)")
     sellerRole: Literal["Manufacturer", "Dealer", "Distributor", "Trader"]
     specifications: Dict[str, str] = {}  # Vendor's spec values - must match product's specSchema keys
+    attributes: Dict[str, Any] = {}  # Variant attributes validated against product's spec templates
     description: Optional[str] = Field(None, max_length=2000, description="Seller's product description")
     images: List[str] = Field(..., min_length=1, description="Mandatory: At least 1 image required from seller")
     quantity: int = Field(..., ge=1, description="Available stock quantity")
@@ -1854,34 +1869,33 @@ class SearchQuery(BaseModel):
 # ============== AUTH DEPENDENCY ==============
 
 async def verify_firebase_token(token: str) -> dict:
-    """Verify Firebase ID token and return decoded token data"""
-    # DEV MODE: When Firebase is not initialized, allow test token for development
-    if not firebase_initialized:
-        # Allow special dev token for testing
-        if token == "dev-test-token":
-            logger.warning("DEV MODE: Using test token for development testing")
-            return {
-                "uid": "dev-test-uid-12345",
-                "email": "admin@test.com",
-                "emailVerified": True,
-                "admin": True
-            }
-        # DEV MODE: Allow any token as firebaseUid for testing employee flows
-        # This enables testing employee access enforcement without Firebase
-        logger.warning(f"DEV MODE: Using token as firebaseUid for testing: {token[:20]}...")
-        return {
-            "uid": token,
-            "email": f"{token}@test.com",
-            "emailVerified": True,
-            "admin": False
-        }
+    """Verify a Firebase ID token and return its decoded claims (fail-closed).
 
+    - Firebase Admin not initialised -> 503 AUTH_UNAVAILABLE. No token is ever
+      accepted as an identity; there is no development shortcut.
+    - Invalid, malformed, expired, revoked or disabled credentials -> 401.
+    - Certificate/network verification failure -> 503 AUTH_UNAVAILABLE.
+    Revocation is checked on every call (check_revoked=True).
+    """
+    if not firebase_initialized:
+        logger.error("Auth unavailable: Firebase Admin is not initialised")
+        raise HTTPException(status_code=503, detail="AUTH_UNAVAILABLE")
     try:
-        decoded_token = firebase_auth.verify_id_token(token)
-        return decoded_token
-    except Exception as e:
-        logger.error(f"Firebase token verification error: {e}")
+        return firebase_auth.verify_id_token(token, check_revoked=True)
+    except firebase_auth.RevokedIdTokenError:
+        logger.warning("Firebase token rejected: revoked")
+        raise HTTPException(status_code=401, detail="Token revoked")
+    except (
+        firebase_auth.ExpiredIdTokenError,
+        firebase_auth.InvalidIdTokenError,
+        firebase_auth.UserDisabledError,
+        ValueError,
+    ) as e:
+        logger.warning(f"Firebase token rejected: {type(e).__name__}")
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    except Exception as e:
+        logger.error(f"Firebase verification unavailable: {type(e).__name__}")
+        raise HTTPException(status_code=503, detail="AUTH_UNAVAILABLE")
 
 async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """
@@ -1974,25 +1988,18 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         else:
             logger.info(f"🔐 Auth: User found in DB for firebaseUid={masked_uid}")
         
-        # DEV MODE: If dev token, ensure admin role
-        if firebaseUid == "dev-test-uid-12345" and not firebase_initialized:
-            if "admin" not in user.get("roles", []):
-                await db.users.update_one(
-                    {"_id": user["_id"]},
-                    {"$set": {"roles": ["admin", "seller", "buyer"], "isAdmin": True}}
-                )
-                user["roles"] = ["admin", "seller", "buyer"]
-                user["isAdmin"] = True
-        
         # Attach Firebase admin claim to user object for require_admin check
         user["_firebase_admin_claim"] = firebase_admin_claim
         
         return serialize_doc(user)
     except HTTPException:
         raise
+    except PyMongoError as e:
+        logger.error(f"Auth database error: {type(e).__name__}")
+        raise HTTPException(status_code=503, detail="DATABASE_UNAVAILABLE")
     except Exception as e:
-        logger.error(f"Auth error: {e}")
-        return None
+        logger.error(f"Auth internal error: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Authentication internal error")
 
 async def require_auth(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """Require authenticated user"""
@@ -2011,14 +2018,8 @@ async def require_auth(credentials: HTTPAuthorizationCredentials = Depends(secur
     
     # Check if account is deleted
     if user.get("accountStatus") == "deleted":
-        deleted_at = user.get("deletedAt")
+        deleted_at = make_timezone_aware(user.get("deletedAt"))
         if deleted_at:
-            # Handle datetime if it was serialized to string
-            if isinstance(deleted_at, str):
-                try:
-                    deleted_at = datetime.fromisoformat(deleted_at.replace('Z', '+00:00'))
-                except ValueError:
-                    deleted_at = datetime.strptime(deleted_at, "%Y-%m-%dT%H:%M:%S.%f")
             # Check if within 30-day grace period
             grace_period_end = deleted_at + timedelta(days=30)
             if datetime.now(timezone.utc) < grace_period_end:
@@ -2113,40 +2114,64 @@ async def require_profile_complete(credentials: HTTPAuthorizationCredentials = D
 
 async def require_admin(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """
-    Require admin user for admin-only endpoints.
-    Uses DUAL-CHECK authorization:
-    1. Firebase Custom Claim (admin: true in token)
-    2. MongoDB isAdmin flag (camelCase SSOT)
-    Both must be true for admin access (defense in depth).
+    Require platform admin for admin-only endpoints.
+
+    Authorization is a DUAL CHECK and neither half alone is sufficient:
+
+    1. ``admin: true`` in the *verified* Firebase ID token. This is a trusted
+       claim: it is minted server-side by Firebase, it never travels from the
+       client or the database, and ``get_current_user`` only attaches it after
+       ``verify_firebase_token`` has validated the token signature.
+    2. ``isAdmin: true`` on the MongoDB user document. This is the revocable
+       half: clearing it removes access immediately without touching Firebase.
+
+    A database flag alone must never grant platform admin — an account holding
+    ``users.isAdmin: true`` whose token carries no admin claim is DENIED. There
+    is no bootstrap exemption and no development bypass; the provisioning path
+    is ``scripts/provision_admin_claim.py``, run once per admin at deployment.
+
+    The account must also be usable: suspended, disabled, banned, deactivated or
+    archived admins are denied even when both flags are present.
     """
     user = await require_auth(credentials)
-    
-    # Check Firebase Custom Claim (primary authorization)
-    firebase_admin_claim = user.get("_firebase_admin_claim", False)
-    
-    # Check MongoDB isAdmin flag - SSOT: camelCase
-    mongodb_is_admin = user.get("isAdmin", False)
-    
-    # Log authorization attempt for audit
+
+    # Half 1 — trusted claim from the verified token (cannot be set by a client
+    # request or by a database write).
+    firebase_admin_claim = user.get("_firebase_admin_claim") is True
+
+    # Half 2 — revocable database flag (SSOT: camelCase).
+    mongodb_is_admin = user.get("isAdmin") is True
+
     structured_logger.info(
         "admin_auth_check",
         user_email=user.get('email'),
         firebase_claim=firebase_admin_claim,
-        mongodb_flag=mongodb_is_admin
+        mongodb_flag=mongodb_is_admin,
     )
-    
-    # DUAL-CHECK: Both Firebase claim AND MongoDB flag must be true
-    # However, for initial setup, allow MongoDB-only admin if no Firebase claims exist yet
+
+    if not firebase_admin_claim:
+        # Either the token has no admin claim, or it was never verified as one.
+        metrics.record_auth_failure("admin_claim_missing")
+        raise HTTPException(status_code=403, detail="Admin access required")
+
     if not mongodb_is_admin:
         metrics.record_auth_failure("admin_access_denied")
         raise HTTPException(status_code=403, detail="Admin access required")
-    
-    # If Firebase claims are properly set up, require both
-    # For now, MongoDB isAdmin is the primary check (backwards compatible)
-    # TODO: Once Firebase custom claims are set for all admins, enable strict dual-check:
-    # if not (firebase_admin_claim and mongodb_is_admin):
-    #     raise HTTPException(status_code=403, detail="Admin access required")
-    
+
+    # The admin account itself must still be usable. ``require_auth`` already
+    # rejects deleted accounts and ``canLogin == False``; these states are not
+    # covered there, and an admin whose account was suspended must lose access.
+    account_status = str(user.get("accountStatus") or "active").strip().lower()
+    if account_status in ADMIN_BLOCKED_ACCOUNT_STATUSES:
+        metrics.record_auth_failure("admin_account_not_active")
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    # Only an explicit False blocks, matching the canonical ``isActive != False``
+    # convention used by the publication gates.
+    if user.get("isActive") is False:
+        metrics.record_auth_failure("admin_account_inactive")
+        raise HTTPException(status_code=403, detail="Admin access required")
+
     return user
 
 async def require_verified_seller(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -2168,8 +2193,49 @@ async def require_verified_seller(credentials: HTTPAuthorizationCredentials = De
     # PHASE 3: Derive seller status from roles array
     roles = user.get("roles", [])
     is_seller = "seller" in roles
-    
-    if not is_seller:
+
+    # P1D: employee identity is not employee authorization. An employee-shaped
+    # account must additionally be active, hold a listing-management permission,
+    # and have an employer that resolves to a valid seller account.
+    #
+    # These checks run before the seller-role check because a real employee
+    # account carries only the ``employee`` role: testing ``seller`` first
+    # refused every employee before its own authorization ran, so
+    # /api/seller/listings rejected the same active, permitted employee scope
+    # that /api/listings (require_seller_scope) accepts. Buyer-only accounts are
+    # neither sellers nor employees and still fail closed below.
+    from services.account.identity import (
+        EMPLOYEE_ACCESS_ACTIVE,
+        employee_access_state,
+        has_employee_context,
+        load_account,
+    )
+    account = load_account(user)
+    is_employee_account = has_employee_context(account) and (
+        account.has_role("employee") or account.declared_account_type == "employee"
+    )
+
+    if is_employee_account:
+        state = employee_access_state(account)
+        if state != EMPLOYEE_ACCESS_ACTIVE:
+            from services.account.verdict import default_message as _msg
+            reason = "EMPLOYEE_DISABLED" if state == "disabled" else "EMPLOYEE_STATUS_UNKNOWN"
+            raise HTTPException(status_code=403, detail={"error": reason, "message": _msg(reason)})
+        from utils.permissions import employee_permission_granted, resolve_employer_seller_id
+        if not (
+            employee_permission_granted(user, "manage_listings")
+            or employee_permission_granted(user, "manage_inventory")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "PERMISSION_DENIED", "message": "Your employee role does not permit seller listing management."},
+            )
+        if not await resolve_employer_seller_id(db, account):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "EMPLOYER_INELIGIBLE", "message": "Your employer's seller account is not eligible for this action."},
+            )
+    elif not is_seller:
         metrics.record_auth_failure("seller_access_denied")
         raise HTTPException(
             status_code=403, 
@@ -2179,7 +2245,91 @@ async def require_verified_seller(credentials: HTTPAuthorizationCredentials = De
     # Check account is active
     if user.get("accountStatus") == "deleted":
         raise HTTPException(status_code=403, detail="Account is deactivated")
-    
+
+    return user
+
+
+def require_seller_scope(permission: str):
+    """FastAPI dependency factory for a seller-side operation.
+
+    Returns a `SellerScope` (utils.permissions) whose `seller_id` is the employer
+    id for an active, permitted employee and the account's own id for a seller or
+    admin. Admission and the employee lifecycle are enforced by the single
+    business-tool verdict, so this cannot drift from the rest of the P1 work:
+    buyer-only -> 403 ROLE_REQUIRED; disabled -> 403 EMPLOYEE_DISABLED;
+    pending/missing/unknown -> 403 EMPLOYEE_STATUS_UNKNOWN; an active employee
+    without `permission` -> 403 PERMISSION_DENIED; an ineligible employer ->
+    403 EMPLOYER_INELIGIBLE. Every refusal happens inside the dependency, before
+    the route body, so a denied request performs no database write.
+    """
+    async def _dependency(user: dict = Depends(require_auth)):
+        from utils.permissions import resolve_seller_write_scope
+        return await resolve_seller_write_scope(db, user, permission)
+    return _dependency
+
+
+async def require_seller_account(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    """Admission for seller-side READS, without deciding the operation.
+
+    `require_verified_seller` admits an employee only when it holds
+    `manage_listings` or `manage_inventory` - both of which are the SAME
+    `inventory.edit` bit. That is right for writes, but it made every read in the
+    seller router unreachable for an employee granted only `inventory.view`,
+    `reports.view` or `quotations.view`, and it forced the read routes to borrow
+    an inventory *write* permission just to be admitted.
+
+    This dependency keeps EVERY gate `require_verified_seller` applies - role,
+    employer resolution, employee lifecycle, deleted account - and drops only the
+    `manage_listings`/`manage_inventory` clause, so each read route can then ask
+    `_resolve_actor_scope` for the exact permission it performs (view_listings,
+    view_reports, view_dashboard, view_enquiries). It deliberately grants
+    nothing: a caller admitted here still has to pass that operation check.
+
+    Authentication mirrors `require_verified_seller` exactly (`security` ->
+    `require_auth(credentials)`) rather than adding a `Depends(require_auth)`
+    edge, so both guards share one auth path.
+
+    Writers continue to use `require_verified_seller`, so the write admission bar
+    is unchanged.
+    """
+    user = await require_auth(credentials)
+
+    roles = user.get("roles", [])
+    is_seller = "seller" in roles
+
+    from services.account.identity import (
+        EMPLOYEE_ACCESS_ACTIVE,
+        employee_access_state,
+        has_employee_context,
+        load_account,
+    )
+    account = load_account(user)
+    is_employee_account = has_employee_context(account) and (
+        account.has_role("employee") or account.declared_account_type == "employee"
+    )
+
+    if is_employee_account:
+        state = employee_access_state(account)
+        if state != EMPLOYEE_ACCESS_ACTIVE:
+            from services.account.verdict import default_message as _msg
+            reason = "EMPLOYEE_DISABLED" if state == "disabled" else "EMPLOYEE_STATUS_UNKNOWN"
+            raise HTTPException(status_code=403, detail={"error": reason, "message": _msg(reason)})
+        from utils.permissions import resolve_employer_seller_id
+        if not await resolve_employer_seller_id(db, account):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "EMPLOYER_INELIGIBLE", "message": "Your employer's seller account is not eligible for this action."},
+            )
+    elif not is_seller:
+        metrics.record_auth_failure("seller_access_denied")
+        raise HTTPException(
+            status_code=403,
+            detail="You must register as a seller to access this section."
+        )
+
+    if user.get("accountStatus") == "deleted":
+        raise HTTPException(status_code=403, detail="Account is deactivated")
+
     return user
 
 
@@ -2202,23 +2352,19 @@ async def require_gst_verified_seller(credentials: HTTPAuthorizationCredentials 
     """
     user = await require_verified_seller(credentials)
     
-    # Check seller status (fail closed: only an explicitly publishable status passes;
-    # a missing, null or unknown sellerStatus is denied, never defaulted to active)
-    seller_status = user.get("sellerStatus")
-    if seller_status not in ("active", "approved"):
+    # Central publication policy (services/publication_eligibility.py): the only
+    # authority for GST (gst.verified is True) and seller status. Fail closed.
+    from services.publication_eligibility import seller_gst_is_verified, seller_is_publishable
+    if not seller_is_publishable(user):
+        gst_verified = seller_gst_is_verified(user)
+        if not gst_verified:
+            raise HTTPException(
+                status_code=403,
+                detail=f"GST verification required. Current status: {(user.get('gst') or {}).get('status', 'none')}"
+            )
         raise HTTPException(
             status_code=403,
             detail="Seller account is not active. Contact support for assistance."
-        )
-    
-    # Check GST verification status - SSOT: gst.status must be "verified"
-    gst = user.get("gst", {})
-    gst_status = gst.get("status", "none")
-    
-    if gst_status != "verified":
-        raise HTTPException(
-            status_code=403,
-            detail=f"GST verification required. Current status: {gst_status}"
         )
     
     return user
@@ -2295,6 +2441,23 @@ async def register_user(request: Request, user_data: UserCreate):
         "isAdmin": False
     }
     
+    # --- Approved user-schema extensions (single source: schema_state_service) ---
+    # No-op while the baseline schema is active: only fields an administrator
+    # approved AND activated are filled or accepted here. Unapproved proposals
+    # and protected business fields never reach the document.
+    try:
+        from services.user_schema_contract import apply_approved_schema_to_registration
+
+        try:
+            _raw_payload = await request.json()
+        except Exception:
+            _raw_payload = {}
+        await apply_approved_schema_to_registration(
+            db, user_doc, _raw_payload if isinstance(_raw_payload, dict) else {}
+        )
+    except Exception as schema_error:  # noqa: BLE001 - registration must not fail on schema state
+        logger.warning(f"Approved user-schema extension skipped for {user_data.email}: {schema_error}")
+
     try:
         await db.users.insert_one(user_doc)
         logger.info(f"New user registered: {user_data.email}")
@@ -3060,14 +3223,19 @@ async def get_current_user_profile(user: dict = Depends(require_auth)):
 async def get_subscription_status_api(user: dict = Depends(require_auth)):
     """Get current user's subscription status, plan, and feature limits (with overrides)."""
     from config.plan_features import get_effective_limits
-    limits = await get_effective_limits(db, user)
+    # This endpoint serves every signed-in account, so resolve the authenticated
+    # account's own subscription - or, for an authorized employee, the employer's
+    # subscription - rather than requiring a seller scope (P1c).
+    limits = await get_effective_limits(db, user, account_owner=True)
     plan = limits.pop("plan", "free")
     is_expired = limits.pop("isExpired", False)
     status = limits.pop("status", "free")
 
-    # Get endDate from sub doc
-    from utils.permissions import resolve_seller_id
-    seller_id = resolve_seller_id(user)
+    # Get endDate from sub doc. This endpoint serves every signed-in account, so a
+    # buyer resolves to its own subscription record; seller/employee/admin keep
+    # their existing business scope (resolve_seller_id refuses non-seller accounts).
+    from utils.permissions import resolve_account_owner_id
+    seller_id = resolve_account_owner_id(user)
     sub = await db.subscriptions.find_one({"userId": ObjectId(seller_id)})
     end_date = sub.get("endDate") if sub else None
 
@@ -3081,16 +3249,81 @@ async def get_subscription_status_api(user: dict = Depends(require_auth)):
 
 
 @api_router.put("/users/me")
-async def update_user_profile(update_data: UserUpdate, user: dict = Depends(require_auth)):
-    """Update current user profile"""
+async def update_user_profile(request: Request, update_data: UserUpdate, user: dict = Depends(require_auth)):
+    """Update current user profile.
+
+    GST: a seller may submit a GSTIN here; its verification state is never
+    seller-controlled. The GSTIN is applied through the shared
+    ``services.gstin_service`` after the ordinary profile fields, so a changed
+    GSTIN resets verification exactly as it does on the seller profile endpoint.
+    """
     update_dict = {k: v for k, v in update_data.dict().items() if v is not None}
+    submitted_gstin = update_dict.pop("gstNumber", None)
     update_dict["updatedAt"] = datetime.now(timezone.utc)
-    
+
+    # Loudly refuse an attempt to write verification state rather than silently
+    # dropping it: a seller must never believe its profile call verified GST.
+    try:
+        _body = await request.json()
+    except Exception:  # noqa: BLE001 - a non-JSON body has nothing to inspect
+        _body = None
+    if isinstance(_body, dict):
+        forbidden = sorted(
+            key for key in ("gstStatus", "gstDocument", "gstVerified", "gst")
+            if key in _body
+        )
+        if forbidden:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "GSTIN_VERIFICATION_NOT_SELLER_CONTROLLED",
+                    "message": (
+                        "GST verification is set only by an administrator. "
+                        "Submit gstNumber to register or correct a GSTIN."
+                    ),
+                    "fields": forbidden,
+                },
+            )
+
+    # Approved user-schema extensions: validated against the same canonical
+    # schema registration and migrations use (single entry point below).
+    try:
+        from services.user_schema_contract import SchemaValidationError, validated_profile_update
+
+        try:
+            _raw_payload = await request.json()
+        except Exception:
+            _raw_payload = {}
+        await validated_profile_update(db, update_dict, _raw_payload if isinstance(_raw_payload, dict) else {})
+    except SchemaValidationError as schema_error:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "SCHEMA_VALIDATION_FAILED", "fields": schema_error.errors},
+        )
+    except Exception as schema_error:  # noqa: BLE001 - profile update must not fail on schema state
+        logger.warning(f"Approved user-schema validation skipped for {user.get('_id')}: {schema_error}")
+
     await db.users.update_one(
         {"_id": ObjectId(user["_id"])},
         {"$set": update_dict}
     )
-    
+
+    # GSTIN is not an ordinary profile field: it goes through the one service so
+    # the same/​changed/invalid/duplicate rules hold on both profile endpoints.
+    if submitted_gstin is not None:
+        from services.gstin_service import GstinError, update_seller_gstin
+
+        try:
+            await update_seller_gstin(db, ObjectId(user["_id"]), submitted_gstin)
+        except GstinError as gstin_error:
+            logger.warning(
+                f"Profile GSTIN change rejected for {user.get('email')}: {gstin_error}"
+            )
+            raise HTTPException(
+                status_code=gstin_error.status_code,
+                detail={"error": gstin_error.code, "message": str(gstin_error)},
+            )
+
     updated_user = await db.users.find_one({"_id": ObjectId(user["_id"])})
     return serialize_doc(updated_user)
 
@@ -3140,11 +3373,16 @@ async def get_favourites(user: dict = Depends(require_auth)):
 async def upload_gst_certificate(
     owner_name: str = Form(...),
     gst_number: str = Form(...),
-    gst_status: str = Form("pending"),
     gst_document: UploadFile = File(...),
     user: dict = Depends(require_auth)
 ):
-    """Upload GST certificate with owner details"""
+    """Upload GST certificate with owner details.
+
+    The certificate lands in the admin review queue: verification state is fixed
+    at ``pending`` here and can only be changed by an administrator. A submitted
+    ``gst_status`` form field is deliberately not accepted — it was previously
+    written straight into the document, letting a seller self-verify.
+    """
     # Log incoming GST payload for verification
     logger.info(f"GST Upload - User: {user.get('email')}")
     logger.info(f"GST Upload - owner_name: {owner_name}")
@@ -3181,16 +3419,28 @@ async def upload_gst_certificate(
     file_base64 = base64.b64encode(file_content).decode('utf-8')
     document_data = f"data:{gst_document.content_type};base64,{file_base64}"
     
-    # Update user profile with GST details
+    # Unified GST schema: the certificate is a pending submission. The seller
+    # cannot choose the outcome; only an administrator moves it out of pending.
     update_data = {
         "ownerName": owner_name.strip(),
-        "gstNumber": gst_number.upper().strip(),
         "gstDocument": document_data,
         "gst_document_filename": gst_document.filename,
-        "gstStatus": gst_status,
         "updatedAt": datetime.now(timezone.utc)
     }
-    
+
+    # A new GSTIN invalidates any previous verification (canonical rule). When the
+    # submitted number equals the stored one, verification and its metadata stay
+    # exactly as they are.
+    from services.gstin_service import GstinError, normalize_gstin, update_seller_gstin
+
+    try:
+        await update_seller_gstin(db, ObjectId(user["_id"]), gst_number)
+    except GstinError as gstin_error:
+        raise HTTPException(
+            status_code=gstin_error.status_code,
+            detail={"error": gstin_error.code, "message": str(gstin_error)},
+        )
+
     result = await db.users.update_one(
         {"_id": ObjectId(user["_id"])},
         {"$set": update_data}
@@ -3208,10 +3458,11 @@ async def upload_gst_certificate(
         logger.info(f"  - gst_document present: {bool(updated_user.get('gst_document'))}")
     
     return {
-        "message": "GST details uploaded successfully", 
-        "gstStatus": gst_status,
+        "message": "GST details uploaded successfully",
+        "gstStatus": "pending",
+        "gstVerified": False,
         "ownerName": owner_name.strip(),
-        "gstNumber": gst_number.upper().strip()
+        "gstNumber": normalize_gstin(gst_number)
     }
 
 
@@ -3290,11 +3541,48 @@ async def become_seller(
     
     NOTE: seller_type is NOT stored on user - badge comes from each product's sellerRoleForProduct
     """
-    # Check if already a seller
-    if user.get("isSeller"):
+    # P1D: an employee account is managed by its employer and must not
+    # self-promote to a standalone seller account. Buyer-only accounts (no
+    # employee identity) keep this upgrade path.
+    from services.account.identity import has_employee_context, load_account
+    _acct = load_account(user)
+    if has_employee_context(_acct) and (
+        _acct.has_role("employee") or _acct.declared_account_type == "employee"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "EMPLOYEE_ACCOUNT",
+                "message": "Employee accounts are managed by their employer and cannot be upgraded to a seller account.",
+            },
+        )
+
+    # Check if already a seller. Seller identity is the `seller` ROLE - the only
+    # authoritative membership (services/account/account_type.py
+    # `is_seller_account`). The legacy `isSeller` compatibility flag is not
+    # identity and must not block a legitimate registration on its own.
+    if _acct.has_role("seller"):
         raise HTTPException(
             status_code=400,
             detail="You are already registered as a seller"
+        )
+
+    # An account carrying the legacy flag AND a verified GST is an inconsistent
+    # record: it holds a verification the seller role does not account for, and
+    # the $set below would overwrite both `gst.status` and `gst.verified`.
+    # Nothing is written; the account has to be reconciled by an admin first.
+    # GST verification is never inferred from the flag itself.
+    if user.get("isSeller") and (user.get("gst") or {}).get("verified") is True:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "ACCOUNT_STATE_INCONSISTENT",
+                "message": (
+                    "This account has a verified GST number but no seller role. "
+                    "Seller registration would reset that verification, so it "
+                    "was not applied. Please contact support to reconcile the account."
+                ),
+            },
         )
     
     # Check if GST already used by another seller
@@ -4207,6 +4495,120 @@ class DeleteAccountRequest(BaseModel):
     reason: Optional[str] = None
     confirmation: bool = False
 
+
+# Marker written on a listing this account lifecycle hid. It is the record of
+# the prior publication state: only rows that were publicly active before the
+# deletion carry it, and restoration keys off it.
+ACCOUNT_DELETION_UNPUBLISH_REASON = "account_deleted"
+
+
+async def _hide_listings_of_deleted_account(db, seller_oid) -> int:
+    """Move this seller's publicly exposable listings to "inactive".
+
+    Only rows that are genuinely publicly active are touched: `status` must
+    already be "active" AND `isActive` must be True. `isActive: False` on an
+    "active" row means the listing is already deactivated, so the deletion must
+    leave it alone - otherwise it would receive the deletion marker and be
+    republished by a later restore, undoing a deactivation nobody asked to undo.
+    Drafts, inactive, paused and archived rows keep exactly the state they had
+    before the deletion, so restoration puts back only the rows this deletion hid
+    and never publishes a listing that was not publicly active.
+
+    Public visibility is decided only by `services.publication_eligibility`
+    (seller ``gst.verified == True`` plus an active, active-flagged listing).
+    ``accountStatus`` is deliberately NOT a visibility rule, so the deletion is
+    made visible by unpublishing the rows here - the canonical listing predicate
+    then excludes them. This function records intent for restoration and is
+    idempotent, so a repeated or retried deletion re-applies it safely.
+
+    It is the ONLY thing that removes the listing from public discovery: the
+    caller must therefore treat a failure here as a failure of the deletion,
+    not as a best-effort side effect (see `delete_account`).
+    """
+    result = await db.sellerListings.update_many(
+        {"sellerId": seller_oid, "status": "active", "isActive": True},
+        {"$set": {
+            "status": "inactive",
+            "unpublishedReason": ACCOUNT_DELETION_UNPUBLISH_REASON,
+            "unpublishedAt": datetime.now(timezone.utc),
+        }},
+    )
+    if result.modified_count > 0:
+        await _enqueue_seo_refresh(db, seller_oid, "seller_account_deleted")
+    return result.modified_count
+
+
+async def _republish_listings_after_account_restore(db, seller_oid) -> int:
+    """Undo exactly what `_hide_listings_of_deleted_account` did, and nothing else.
+
+    The `unpublishedReason` marker is the preserved prior state: only rows this
+    account's deletion hid carry it, so drafts and rows that were inactive
+    before the deletion stay untouched. Only the listing's own status is
+    restored; public visibility is still decided at read time by
+    `services.publication_eligibility` (seller ``gst.verified == True`` plus an
+    active, active-flagged listing - seller approval, account status and SEO
+    state are NOT visibility rules), so an ineligible seller is restored to
+    their own listing state without ever becoming publicly visible. Idempotent,
+    so a retried restore is safe.
+    """
+    # `status: "inactive"` is part of the identity of a row the deletion hid:
+    # `_hide_listings_of_deleted_account` only ever writes that state together
+    # with the marker. A row that was moved on afterwards (paused or archived by
+    # an operator while the account was deleted) still carries the marker, so
+    # keying on the marker alone would silently undo that later decision. The
+    # restore therefore only reverts rows still sitting in the state the
+    # deletion left them in.
+    result = await db.sellerListings.update_many(
+        {
+            "sellerId": seller_oid,
+            "unpublishedReason": ACCOUNT_DELETION_UNPUBLISH_REASON,
+            "status": "inactive",
+        },
+        {"$set": {
+            "status": "active",
+            "unpublishedReason": None,
+            "unpublishedAt": None,
+            "republishedAt": datetime.now(timezone.utc),
+        }},
+    )
+    if result.modified_count > 0:
+        await _enqueue_seo_refresh(db, seller_oid, "seller_account_restored")
+    return result.modified_count
+
+
+async def _enqueue_seo_refresh(db, seller_oid, reason: str) -> None:
+    """Queue an SEO refresh for a seller whose listings just changed.
+
+    Derived data, same rule as ``_refresh_seller_city_counts``: a queue failure
+    must never fail the account lifecycle write that already succeeded. The SEO
+    worker reconciles from the listing collection, so a dropped enqueue only
+    delays a refresh rather than losing state.
+    """
+    try:
+        from services.seo_refresh_queue import enqueue_for_seller
+
+        await enqueue_for_seller(db, seller_oid, reason)
+    except Exception as exc:  # noqa: BLE001 - never break the caller
+        logger.warning("SEO refresh enqueue failed for seller %s: %s", seller_oid, exc)
+
+
+async def _refresh_seller_city_counts(db, seller_oid, previous=None) -> None:
+    """Recompute the affected activeSellerCities records after a seller event.
+
+    Best effort: the counter is derived data that the admin rebuild reconciles,
+    so a failure here must never fail the operation that changed a listing.
+    """
+    try:
+        from services.seller_location_service import create_seller_location_service
+        await create_seller_location_service(db).refresh_counts_for_seller(
+            seller_oid, previous
+        )
+    except Exception as exc:  # noqa: BLE001 - never break the caller
+        logger.warning(
+            "activeSellerCities refresh failed for seller %s: %s", seller_oid, exc
+        )
+
+
 @api_router.post("/users/me/delete")
 async def delete_account(
     request: DeleteAccountRequest,
@@ -4223,13 +4625,10 @@ async def delete_account(
     if not credentials:
         raise HTTPException(status_code=401, detail="Authentication required")
     
-    # Get user directly without deleted check
+    # Get user directly without deleted check (same fail-closed, revocation-checked verifier)
     token = credentials.credentials
-    try:
-        decoded_token = firebase_auth.verify_id_token(token)
-        firebaseUid = decoded_token['uid']
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid authentication token")
+    decoded_token = await verify_firebase_token(token)
+    firebaseUid = decoded_token['uid']
     
     user = await db.users.find_one({"firebaseUid": firebaseUid})
     if not user:
@@ -4238,12 +4637,47 @@ async def delete_account(
     if not request.confirmation:
         raise HTTPException(status_code=400, detail="Please confirm account deletion")
     
-    # Check if already deleted
+    # Check if already deleted. A repeated call must not be a dead end: an
+    # earlier attempt may have stopped between marking the account and updating
+    # its listings, so the listing lifecycle is re-applied before the existing
+    # response is returned unchanged.
+    #
+    # If that re-application fails, the retry has NOT converged and must not say
+    # it did: the account is already deleted, so this is the user's only way to
+    # finish the job and a silent failure here would leave listings publicly
+    # visible for good.
     if user.get("accountStatus") == "deleted":
+        try:
+            retried = await _hide_listings_of_deleted_account(db, ObjectId(user["_id"]))
+        except Exception:
+            logger.exception(
+                "Retried deletion of user %s could not unpublish its listings; "
+                "the account remains deleted with publicly visible listings.",
+                user["_id"],
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Account is deactivated but its listings could not be "
+                    "unpublished. Please retry."
+                ),
+            )
+        await _refresh_seller_city_counts(db, ObjectId(user["_id"]))
+        logger.info(
+            "Retried deletion of user %s healed %s listing(s)", user["_id"], retried
+        )
         raise HTTPException(status_code=400, detail="Account is already deactivated")
     
+    # Seller identity for the lifecycle checks below: the `seller` role is
+    # authoritative and the compatibility `isSeller` flag is accepted as an
+    # additional signal, but a flag that contradicts the roles cannot grant
+    # seller authorization anywhere else, so it is only used to keep legacy
+    # flag-only accounts protected.
+    from services.account.account_type import is_seller_account
+    is_seller_account_flag = is_seller_account(user) or bool(user.get("isSeller"))
+
     # Check if seller has active confirmed deals
-    if user.get("isSeller"):
+    if is_seller_account_flag:
         active_deals = await db.inquiries.count_documents({
             "sellerId": ObjectId(user["_id"]),
             "status": "confirmed",
@@ -4255,6 +4689,24 @@ async def delete_account(
                 detail=f"Cannot delete account: You have {active_deals} active confirmed deal(s). Please resolve them first."
             )
     
+    # Unpublish this seller's publicly active listings BEFORE the account is
+    # marked deleted.
+    #
+    # Ordering is load-bearing. Deleting the account is NOT itself a public
+    # visibility rule (see `services.publication_eligibility.
+    # seller_visibility_gates`, the nine public conditions): the ONLY thing that
+    # removes these listings from public discovery is this unpublish. Doing it first means a failure
+    # here aborts the request while the account is still active, so the user can
+    # simply retry. The previous order (account first) left a deleted,
+    # non-loginable account whose listings were still publicly visible, with no
+    # self-service way to finish the job.
+    #
+    # The write is idempotent - it matches only rows still in status "active" -
+    # so the already-deleted retry path re-applies it safely.
+    listings_hidden = await _hide_listings_of_deleted_account(
+        db, ObjectId(user["_id"])
+    )
+
     # Soft delete the account
     deletion_data = {
         "accountStatus": "deleted",
@@ -4270,22 +4722,14 @@ async def delete_account(
         {"$set": deletion_data}
     )
     
-    # If seller, unpublish all listings
-    # SSOT: Use seller_listings with sellerId (ObjectId) and status field
-    if user.get("isSeller"):
-        listings_result = await db.sellerListings.update_many(
-            {"sellerId": ObjectId(user["_id"]), "status": "active"},
-            {"$set": {
-                "status": "inactive",
-                "unpublishedReason": "account_deleted",
-                "unpublishedAt": datetime.now(timezone.utc)
-            }}
-        )
-        if listings_result.modified_count > 0:
-            from services.seo_refresh_queue import enqueue_for_seller
-            await enqueue_for_seller(db, ObjectId(user["_id"]), "seller_account_deleted")
+    # Derived data only once the listing write has succeeded: the seller's city
+    # no longer has a public listing from this account. Best effort by design.
+    await _refresh_seller_city_counts(db, ObjectId(user["_id"]))
     
-    logger.info(f"Account soft-deleted: user_id={user['_id']}, email={user.get('email')}")
+    logger.info(
+        f"Account soft-deleted: user_id={user['_id']}, email={user.get('email')}, "
+        f"listings_hidden={listings_hidden}"
+    )
     
     return {
         "message": "Account deactivated successfully",
@@ -4303,20 +4747,29 @@ async def restore_account(credentials: HTTPAuthorizationCredentials = Depends(se
         raise HTTPException(status_code=401, detail="Authentication required")
     
     token = credentials.credentials
-    try:
-        decoded_token = firebase_auth.verify_id_token(token)
-        firebaseUid = decoded_token['uid']
-    except Exception:
-        raise HTTPException(status_code=401, detail="Invalid authentication token")
+    decoded_token = await verify_firebase_token(token)
+    firebaseUid = decoded_token['uid']
     
     user = await db.users.find_one({"firebaseUid": firebaseUid})
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     
     if user.get("accountStatus") != "deleted":
+        # A repeated call must not be a dead end either: an interrupted restore
+        # leaves the account active with rows still marked by its deletion, and
+        # re-applying the republish heals that. Only an ACTIVE account is
+        # healed - an archived, suspended or banned account must never have
+        # listings republished.
+        if user.get("accountStatus") == "active":
+            healed = await _republish_listings_after_account_restore(db, ObjectId(user["_id"]))
+            if healed:
+                logger.warning(
+                    "Restore healed %s listing(s) left unpublished by an interrupted restore for user %s",
+                    healed, user["_id"],
+                )
         raise HTTPException(status_code=400, detail="Account is not deactivated")
     
-    deleted_at = user.get("deletedAt")
+    deleted_at = make_timezone_aware(user.get("deletedAt"))
     if not deleted_at:
         raise HTTPException(status_code=400, detail="Cannot restore account - invalid state")
     
@@ -4344,24 +4797,35 @@ async def restore_account(credentials: HTTPAuthorizationCredentials = Depends(se
         {"$set": restore_data}
     )
     
-    # Republish listings that were unpublished due to deletion
-    # SSOT: Use seller_listings with sellerId (ObjectId)
-    if user.get("isSeller"):
-        listings_result = await db.sellerListings.update_many(
-            {
-                "sellerId": ObjectId(user["_id"]),
-                "unpublishedReason": "account_deleted"
-            },
-            {"$set": {
-                "status": "active",
-                "unpublishedReason": None,
-                "unpublishedAt": None,
-                "republishedAt": datetime.now(timezone.utc)
-            }}
+    # Republish exactly the listings this account's deletion hid. Not gated on
+    # the compatibility `isSeller` flag and not a blanket republish: the query
+    # is scoped to this account's sellerId AND to the rows the deletion marked,
+    # so drafts and previously inactive rows stay as they were. Public
+    # visibility still goes through services.publication_eligibility.
+    #
+    # Unlike deletion, the account write comes first here and that ordering is
+    # safe: a failure below leaves an active account whose listings are still
+    # unpublished - under-delivery, never a hidden-but-public listing - and the
+    # next restore call heals it (see `_republish_listings_after_account_restore`
+    # for why the retry converges). Surfaced loudly so the admin/user knows the
+    # restore is only partly applied rather than silently returning success.
+    try:
+        await _republish_listings_after_account_restore(db, ObjectId(user["_id"]))
+    except Exception:
+        logger.exception(
+            "Restore of user %s republished no listings; account is active but its "
+            "listings are still unpublished. A repeat restore retries this step.",
+            user["_id"],
         )
-        if listings_result.modified_count > 0:
-            from services.seo_refresh_queue import enqueue_for_seller
-            await enqueue_for_seller(db, ObjectId(user["_id"]), "seller_account_restored")
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Account reactivated but its listings could not be republished. "
+                "Please retry the restore."
+            ),
+        )
+    # The seller's city has active listings again (derived data, best effort).
+    await _refresh_seller_city_counts(db, ObjectId(user["_id"]))
     
     logger.info(f"Account restored: user_id={user['_id']}, email={user.get('email')}")
     
@@ -4414,7 +4878,7 @@ async def get_deleted_accounts(admin: dict = Depends(require_admin)):
     
     # Process and add computed fields
     for account in accounts:
-        deleted_at = account.get("deletedAt")
+        deleted_at = make_timezone_aware(account.get("deletedAt"))
         if deleted_at and account.get("accountStatus") == "deleted":
             grace_end = deleted_at + timedelta(days=30)
             account["can_restore"] = datetime.now(timezone.utc) < grace_end
@@ -4456,19 +4920,26 @@ async def admin_restore_deleted_account(user_id: str, admin: dict = Depends(requ
         {"$set": restore_data}
     )
     
-    # Republish listings - SSOT: sellerId is ObjectId in seller_listings
-    listings_result = await db.sellerListings.update_many(
-        {"sellerId": ObjectId(user_id), "unpublishedReason": "account_deleted"},
-        {"$set": {
-            "status": "active",
-            "unpublishedReason": None,
-            "unpublishedAt": None,
-            "republishedAt": datetime.now(timezone.utc)
-        }}
-    )
-    if listings_result.modified_count > 0:
-        from services.seo_refresh_queue import enqueue_for_seller
-        await enqueue_for_seller(db, ObjectId(user_id), "seller_account_restored")
+    # Republish exactly the listings this account's deletion hid. Same helper as
+    # the self-service restore, so both admin paths and the user path agree and
+    # stay idempotent. A failure is surfaced instead of being reported as a
+    # completed restore; the account is already active, so retrying heals it.
+    try:
+        await _republish_listings_after_account_restore(db, ObjectId(user_id))
+    except Exception:
+        logger.exception(
+            "Admin restore of user %s republished no listings; account is active "
+            "but its listings are still unpublished. A repeat restore retries this step.",
+            user_id,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Account reactivated but its listings could not be republished. "
+                "Please retry the restore."
+            ),
+        )
+    await _refresh_seller_city_counts(db, ObjectId(user_id))
     
     logger.info(f"Admin {admin['email']} restored account: user_id={user_id}")
     
@@ -4510,14 +4981,28 @@ async def admin_archive_deleted_account(user_id: str, admin: dict = Depends(requ
 async def get_categories():
     """
     SSOT: sellerListings is the SINGLE SOURCE OF TRUTH.
-    Returns categories that have at least 1 active seller listing.
-    Uses listing.categoryId directly.
+    Returns categories that have at least 1 publicly listed product.
+
+    listingCount counts only listings whose product is publicly visible under the
+    shared publication policy (publicly_listed_product_ids), so it agrees with
+    /api/products and product detail. Raw active listings are not counted.
     """
+    from services.publication_eligibility import publicly_listed_product_ids, with_product_visibility
+    listed_ids = await publicly_listed_product_ids(db)
+    if not listed_ids:
+        return []
+    visible_ids = [p["_id"] for p in await db.products.find(
+        with_product_visibility({"_id": {"$in": listed_ids}}), {"_id": 1}
+    ).to_list(None)]
+    if not visible_ids:
+        return []
     pipeline = [
-        # Only ACTIVE listings with categoryId
+        # Only listings of publicly visible products
         {"$match": {
             "status": "active",
-            "categoryId": {"$ne": None}
+            "isActive": True,
+            "categoryId": {"$ne": None},
+            "productId": {"$in": visible_ids}
         }},
         # Group by categoryId from listing
         {"$group": {
@@ -4532,9 +5017,8 @@ async def get_categories():
             "as": "category"
         }},
         {"$unwind": "$category"},
-        # Only active categories
-        {"$match": {"category.isActive": {"$ne": False}}},
-        # Final shape
+        # Final shape. Category active-state is deliberately NOT a filter: an inactive
+        # category must not hide a published product from the public catalog.
         {"$project": {
             "_id": {"$toString": "$_id"},
             "name": "$category.name",
@@ -4573,25 +5057,24 @@ async def get_public_categories():
     """
     SSOT: sellerListings is the SINGLE SOURCE OF TRUTH.
     
-    Categories are visible ONLY if they have active seller listings.
-    productCount = unique products with active listings
-    listingCount = total active listings
+    Categories are visible ONLY if they have publicly visible products.
+    productCount = unique publicly visible products
+    listingCount = listings of publicly visible products (shared publication policy)
     
     Uses listing.categoryId directly (NOT product.categoryId)
     """
+    from services.publication_eligibility import publicly_listed_product_ids, with_product_visibility
+    listed_ids = await publicly_listed_product_ids(db)
+    visible_ids = [p["_id"] for p in await db.products.find(
+        with_product_visibility({"_id": {"$in": listed_ids}}), {"_id": 1}
+    ).to_list(None)] if listed_ids else []
     pipeline = [
-        # Stage 1: Only ACTIVE seller listings
+        # Stage 1: Only listings of publicly visible products (shared publication policy).
         {"$match": {
             "status": "active",
-            "$or": [
-                {"isActive": True},
-                {"isActive": {"$exists": False}}
-            ],
-            "$or": [
-                {"isDeleted": False},
-                {"isDeleted": {"$exists": False}}
-            ],
-            "categoryId": {"$ne": None}  # Must have categoryId
+            "isActive": True,
+            "categoryId": {"$ne": None},  # Must have categoryId
+            "productId": {"$in": visible_ids}
         }},
         # Stage 2: Group by categoryId directly from listing
         {"$group": {
@@ -4612,9 +5095,9 @@ async def get_public_categories():
         }},
         # Stage 5: Unwind category
         {"$unwind": "$category"},
-        # Stage 6: Only active categories
-        {"$match": {"category.isActive": {"$ne": False}}},
-        # Stage 7: Final shape
+        # Category active-state is not a public product filter: an inactive category
+        # must not hide a published product from the catalog.
+        # Final shape
         {"$project": {
             "_id": {"$toString": "$_id"},
             "name": "$category.name",
@@ -4805,14 +5288,11 @@ async def get_products(
     """
     logger.info(f"[Products API] Request with categoryId={category_id}")
     from services.publication_eligibility import product_visibility_stage, publishable_seller_match
-    from services.seo_category_events import category_version_lookup_stages
+    # Listing rule matches publicly_listed_product_ids / listing_is_publishable:
+    # status active AND isActive is True (a missing isActive is not publishable).
     base_match = {
         "status": "active",
-        "isActive": {"$ne": False},
-        "$or": [
-            {"isActive": True},
-            {"isActive": {"$exists": False}}
-        ]
+        "isActive": True,
     }
     
     # SSOT: Filter by listing's categoryId BEFORE grouping
@@ -4826,8 +5306,12 @@ async def get_products(
     pipeline = [
         # Stage 1: Filter active listings (and by category if specified)
         {"$match": base_match},
-        # Stage 1b: Publication policy - the listing's seller must be GST-verified and
-        # not suspended/banned. Revoked sellers' listings never reach the public list.
+        # Stage 1b: Publication policy - the listing's seller must satisfy the
+        # full public seller policy via publishable_seller_match() below (seller
+        # role, Boolean gst.verified, gst.number + gst.status, status/accountStatus
+        # active, isActive/canLogin true, not deleted, not banned/suspended).
+        # Governance fields DO remove a listing: an inactive or suspended seller
+        # is not publicly visible.
         {"$lookup": {
             "from": "users",
             "localField": "sellerId",
@@ -4835,7 +5319,7 @@ async def get_products(
             "as": "seller_doc"
         }},
         {"$unwind": "$seller_doc"},
-        # Shared publication predicate (GST verified, sellerStatus active/approved, not blocked).
+        # Shared publication predicate: gst.verified is the literal Boolean true.
         {"$match": publishable_seller_match("seller_doc")},
         # Stage 2: Group by productId
         {"$group": {
@@ -4859,10 +5343,10 @@ async def get_products(
             "path": "$product_info",
             "preserveNullAndEmptyArrays": True
         }},
-        # Stage 3b: Publication policy - product must be SEO-approved and not deleted/deactivated.
+        # Stage 3b: Publication policy - the product record must exist. Product
+        # lifecycle and SEO fields are not public visibility restrictions.
         # Single rule source: services/publication_eligibility.product_visibility_stage.
         product_visibility_stage("product_info"),
-        *category_version_lookup_stages("product_info"),
         # Stage 4: Lookup category from listing's categoryId
         {"$lookup": {
             "from": "categories",
@@ -4877,7 +5361,17 @@ async def get_products(
         # Stage 5: Project final shape
         {"$project": {
             "_id": {"$toString": "$_id"},
-            "name": {"$ifNull": ["$product_info.name", "$firstProductName"]},
+            "name": {"$ifNull": [
+                {"$cond": [
+                    {"$and": [
+                        {"$eq": [{"$type": "$product_info.name"}, "string"]},
+                        {"$gt": ["$product_info.name", ""]},
+                    ]},
+                    "$product_info.name",
+                    None,
+                ]},
+                "$firstProductName",
+            ]},
             "slug": "$product_info.slug",
             "description": {"$ifNull": ["$product_info.description", "$firstDescription"]},
             "categoryId": {"$toString": "$firstCategoryId"},
@@ -4903,8 +5397,12 @@ async def get_products(
                 }
             }
         }},
-        # Stage 6: Filter out null names
-        {"$match": {"name": {"$ne": None, "$ne": ""}}},
+        # Stage 6: Filter out products with neither a usable product name nor a
+        # listing fallback. Both null and "" are rejected: the previous
+        # {"$ne": None, "$ne": ""} literal was a duplicate dict key, so Python
+        # silently kept only {"$ne": ""} and let null names through to the
+        # response. $nin tests both values in one operator.
+        {"$match": {"name": {"$nin": [None, ""]}}},
         # Stage 7: Sort and limit
         {"$sort": {"sellerCount": -1, "name": 1}},
         {"$limit": 500}
@@ -5102,7 +5600,8 @@ async def create_product(
 @api_router.get("/products/by-category/{category_id}")
 async def get_products_by_category(category_id: str):
     """Get all products in a category (for vendor listing)"""
-    # Products must be active AND not soft-deleted
+    # Public product discovery: the product record's own lifecycle flags are not a
+    # visibility restriction; seller GST + an active listing decide publication.
     # SSOT: Query both categoryId (ObjectId) and category_id (string) for backward compatibility
     try:
         cat_oid = ObjectId(category_id)
@@ -5115,8 +5614,6 @@ async def get_products_by_category(category_id: str):
             {"categoryId": cat_oid},
             {"category_id": category_id}
         ],
-        # SSOT: Use isActive (camelCase) - exclude soft-deleted
-        "isActive": {"$ne": False},
     })).sort("name", 1).to_list(500)  # Sort by name ascending
     
     # Normalize field name for frontend and filter by active status
@@ -5178,8 +5675,9 @@ async def get_product_with_sellers(product_identifier: str):
         if full_product:
             product_info = full_product
     
-    # Publication policy (services/publication_eligibility): SEO approval and
-    # product visibility. Not public -> same 404 as not found (no existence leak).
+    # Publication policy (services/publication_eligibility): the product record must
+    # exist and at least one GST-verified seller must publish it. Not public -> same
+    # 404 as not found (no existence leak).
     from services.publication_eligibility import product_is_publicly_visible, publicly_listed_product_ids
     if not product_is_publicly_visible(product_info):
         logger.warning(f"[ProductDetail] Product not publicly visible: {decoded_identifier}")
@@ -5219,10 +5717,12 @@ async def get_product_with_sellers(product_identifier: str):
         
         try:
             seller = await db.users.find_one({"_id": seller_id})
-            # Publication policy: a listing whose seller is not GST-verified or is
-            # suspended/banned is never shown publicly, even if the listing says active.
-            from services.publication_eligibility import seller_is_publishable
-            if not seller_is_publishable(seller):
+            # Publication policy: a listing is shown publicly only when its seller
+            # satisfies the full nine-condition public rule (see
+            # services/publication_eligibility.seller_visibility_gates), even if the
+            # listing says active.
+            from services.publication_eligibility import seller_is_publicly_visible
+            if not seller_is_publicly_visible(seller):
                 continue
             if seller:
                 seller_info = {
@@ -5322,7 +5822,6 @@ async def get_product_with_sellers(product_identifier: str):
         "normalized_spec_hash": product_info.get("normalized_spec_hash"),
         "sellerCount": seller_stats["sellerCount"],
         "listingCount": seller_stats["listingCount"],
-        "totalActiveListingCount": seller_stats["totalActiveListingCount"],
         "verifiedSellerCount": seller_stats["verifiedSellerCount"],
         "sellers": sellers
     }
@@ -5348,7 +5847,9 @@ async def get_product_seo_data(product_identifier: str):
     Returns:
     - seoTitle (55-65 chars, CTR-optimized)
     - seoDescription (150-160 chars, with seller count, price, MOQ)
-    - seoContent (300-500 words, H1/H2 structured)
+    - seoContent (H1/H2 structured; word count bounded by
+      SEOService.SEO_CONTENT_WORD_MIN..SEO_CONTENT_WORD_MAX, never by a number
+      restated here)
     - jsonLd (Product + AggregateOffer schema)
     - breadcrumbJsonLd
     - faqJsonLd (FAQ schema for rich snippets)
@@ -5382,7 +5883,6 @@ async def get_product_seo_data(product_identifier: str):
     # Publication policy: SEO payload is public only for an approved, visible product.
     from services.publication_eligibility import product_is_publicly_visible as _pub_visible
     from services.publication_eligibility import publicly_listed_product_ids as _listed_ids
-    from services.publication_eligibility import PUBLISHABLE_SELLER_STATUSES as _PUBLISHABLE_SELLER_STATUSES
     from services.publication_eligibility import publishable_seller_match as _publishable_seller_match
     if not _pub_visible(product_info):
         raise HTTPException(status_code=404, detail="Product not found")
@@ -5413,11 +5913,16 @@ async def get_product_seo_data(product_identifier: str):
     # verifiedSellerCount = eligible sellers with users.gst.verified.
     seller_stats = await fetch_product_seller_stats(db, product_oid)
 
-    # Get eligible seller listings with seller info. Mirrors the approved
-    # Phase 1 seller rules (inner join on users; excludes deleted /
-    # deactivated / suspended / banned accounts) so every card and every
-    # derived price/MOQ/city stat comes from a counted eligible seller and
-    # can never contradict sellerCount.
+    # Get publicly visible seller listings with seller info. Public visibility
+    # policy: the listing has status == "active" and isActive is True (above) and
+    # the seller satisfies all NINE public conditions enforced by
+    # ``publishable_seller_match`` below - seller role, Boolean gst.verified,
+    # gst.number and gst.status, status/accountStatus active, isActive true, not
+    # deleted, not banned/suspended. ``sellerStatus`` approval, ``canLogin``,
+    # profile completeness and email verification are NOT visibility filters
+    # (they gate publishing new listings, not being seen). So every card and
+    # every derived price/MOQ/city stat comes from a publicly visible listing
+    # and can never contradict sellerCount.
     pipeline = [
         {"$match": {"productId": product_oid, "status": "active", "isActive": True}},
         {"$lookup": {
@@ -5428,10 +5933,10 @@ async def get_product_seo_data(product_identifier: str):
         }},
         {"$unwind": "$sellerData"},
         {"$match": {
-            "sellerData.accountStatus": {"$ne": "deleted"},
-            "sellerData.isActive": {"$ne": False},
-            "sellerData.sellerStatus": {"$in": _PUBLISHABLE_SELLER_STATUSES},
-            # Central policy: only GST-verified, non-blocked sellers reach JSON-LD.
+            # Central public visibility policy: the full nine-condition seller
+            # rule (services/publication_eligibility.seller_visibility_gates).
+            # ``sellerStatus`` approval is authorization to publish, not a
+            # visibility condition, so it is deliberately absent here.
             **_publishable_seller_match("sellerData"),
         }},
         {"$project": {
@@ -5542,15 +6047,19 @@ async def get_product_seo_data(product_identifier: str):
             similar = await db.products.find(await public_product_query(db, {
                 "categoryId": cat_oid,
                 "_id": {"$ne": product_oid},
-                "isActive": {"$ne": False}
             })).limit(5).to_list(5)
             similar_products = [{"_id": str(p["_id"]), "name": p.get("name"), "slug": p.get("slug")} for p in similar]
         except:
             pass
     
     # Generate SEO data using MARKETPLACE STANDARD v2.0
-    # Use stored SEO data if available, otherwise generate fresh
-    seo_title = product_info.get("seoTitle") or seo_service.generate_seo_title(product_name, category_name)
+    # Use stored SEO data if available, otherwise generate fresh. A stored title
+    # is served only when it satisfies the title contract (length + brand +
+    # "India"); otherwise the builder regenerates it, so a stored title can no
+    # longer bypass the brand suffix.
+    seo_title = seo_service.resolve_seo_title(
+        product_info.get("seoTitle"), product_name, category_name
+    )
     # B5: a stored description is served only when it is usable (not broken, not
     # a name repeat) AND it is either manually edited or written by the current
     # SEO version. Otherwise a distinct per-product description is generated.
@@ -5566,10 +6075,17 @@ async def get_product_seo_data(product_identifier: str):
             product_name, product_slug, seller_count, min_price, max_price,
             category_name=category_name,
         )
-    seo_content = product_info.get("seoContent") or seo_service.generate_seo_content(
-        product_name, category_name, specifications, 
-        product_info.get("description"), seller_count, available_cities
-    )
+    # The same contract governs stored and generated content: a stored block that
+    # falls outside the word/H1/H2 contract is replaced by a generated one, so
+    # one rule decides what is served. Generation runs only when it is needed.
+    stored_content = product_info.get("seoContent")
+    if stored_content and seo_service.validate_seo_content(stored_content)["ok"]:
+        seo_content = stored_content
+    else:
+        seo_content = seo_service.generate_seo_content(
+            product_name, category_name, specifications,
+            product_info.get("description"), seller_count, available_cities
+        )
     
     # Generate JSON-LD structured data
     product_json_ld = seo_service.generate_json_ld(
@@ -5620,7 +6136,6 @@ async def get_product_seo_data(product_identifier: str):
         "internalLinks": internal_links,
         "sellerCount": seller_count,
         "listingCount": seller_stats["listingCount"],
-        "totalActiveListingCount": seller_stats["totalActiveListingCount"],
         "verifiedSellerCount": seller_stats["verifiedSellerCount"],
         "sellersByCity": sellers_by_city,
         "minPrice": min_price,
@@ -5822,12 +6337,13 @@ async def get_product(product_id: str):
 # ============== PRODUCT REQUEST ENDPOINTS ==============
 
 @api_router.post("/product-requests")
-async def create_product_request(request: ProductRequestCreate, user: dict = Depends(require_auth)):
+async def create_product_request(request: ProductRequestCreate, scope=Depends(require_seller_scope("manage_listings"))):
     """Vendor submits a request for a product not found in catalog"""
+    user = scope.user
     # Check if similar request already exists
     existing = await db.product_requests.find_one({
-        "categoryId": ObjectId(request.category_id),
-        "productName": {"$regex": f"^{request.product_name}$", "$options": "i"},
+        "categoryId": ObjectId(request.categoryId),
+        "productName": {"$regex": f"^{request.productName}$", "$options": "i"},
         "status": {"$in": ["pending", "approved"]}
     })
     
@@ -5838,13 +6354,14 @@ async def create_product_request(request: ProductRequestCreate, user: dict = Dep
     
     request_doc = {
         "_id": ObjectId(),
-        "categoryId": ObjectId(request.category_id),
+        "categoryId": ObjectId(request.categoryId),
         "family": request.family,
         "variant": request.variant,
-        "productName": request.product_name,
-        "technicalDetails": request.technical_details,
-        "supportingDocument": request.supporting_document,
-        "requestedBy": ObjectId(user["_id"]),
+        "productName": request.productName,
+        "technicalDetails": request.technicalDetails,
+        "supportingDocument": request.supportingDocument,
+        "requestedBy": ObjectId(scope.seller_id),
+        "requestedByActor": ObjectId(scope.actor_id) if scope.actor_id else None,
         "status": "pending",  # pending, approved, rejected
         "createdAt": datetime.now(timezone.utc),
         "updatedAt": datetime.now(timezone.utc)
@@ -5858,10 +6375,10 @@ async def create_product_request(request: ProductRequestCreate, user: dict = Dep
     }
 
 @api_router.get("/product-requests/my")
-async def get_my_product_requests(user: dict = Depends(require_auth)):
+async def get_my_product_requests(scope=Depends(require_seller_scope("manage_listings"))):
     """Get current user's product requests"""
     requests = await db.product_requests.find({
-        "requestedBy": ObjectId(user["_id"])
+        "requestedBy": ObjectId(scope.seller_id)
     }).sort("createdAt", -1).to_list(50)
     return serialize_doc(requests)
 
@@ -5944,17 +6461,82 @@ async def reject_product_request(
 
 # ============== LISTING ENDPOINTS ==============
 
+async def _claim_legacy_listing_without_variant(db, product_oid, seller_oid, variant_oid):
+    """
+    Return the seller's legacy listing for (product, seller) that has no
+    `variantId`, but only when adopting it is unambiguous.
+
+    A listing written before variant-aware identity can carry `variantId: None`.
+    Such a row cannot be matched to a variant by itself, so it is adopted only
+    when there is exactly one candidate AND the product has exactly one variant
+    (the only variant the row can possibly mean). In every other case the row is
+    left untouched and the caller creates a variant-specific listing: a missing
+    variant is never attached to an arbitrary listing, and no legacy row is
+    deduplicated or deleted.
+    """
+    legacy = await db.sellerListings.find({
+        "productId": product_oid,
+        "sellerId": seller_oid,
+        "variantId": None,  # matches both an explicit null and a missing field
+    }).to_list(length=2)
+
+    if not legacy:
+        return None
+
+    if len(legacy) > 1:
+        logger.warning(
+            "Legacy listings without variantId are ambiguous for product %s "
+            "seller %s (%d rows); none is adopted",
+            product_oid, seller_oid, len(legacy),
+        )
+        return None
+
+    variant_count = await db.productVariants.count_documents({"productId": product_oid})
+    if variant_count != 1:
+        logger.warning(
+            "Legacy listing %s for product %s has no variantId and the product "
+            "has %s variants; leaving it untouched",
+            legacy[0].get("_id"), product_oid, variant_count,
+        )
+        return None
+
+    # Conditional claim: if a concurrent request claims the row first, this
+    # matches nothing and the caller falls through to creating a new listing.
+    try:
+        claimed = await db.sellerListings.update_one(
+            {"_id": legacy[0]["_id"], "variantId": None},
+            {"$set": {
+                "variantId": variant_oid,
+                "updatedAt": datetime.now(timezone.utc),
+            }},
+        )
+    except DuplicateKeyError:
+        logger.warning(
+            "Legacy listing %s could not claim variant %s (duplicate key); "
+            "leaving it untouched",
+            legacy[0].get("_id"), variant_oid,
+        )
+        return None
+
+    if claimed.modified_count != 1:
+        return None
+    return await db.sellerListings.find_one({"_id": legacy[0]["_id"]})
+
+
 @api_router.post("/listings")
-async def create_listing(listing: ListingCreate, user: dict = Depends(require_auth)):
+async def create_listing(listing: ListingCreate, scope=Depends(require_seller_scope("manage_listings"))):
     """
     Create or update a seller listing.
     
     SSOT: Uses seller_listings collection exclusively.
-    Unique constraint: (productId, sellerId) - ONE listing per product per seller.
+    Unique constraint: (sellerId, productId, variantId) - ONE listing per
+    product variant per seller. A seller may hold several listings for the same
+    product, one per variant.
     
     Behavior:
-    - If listing exists for this (product, seller) -> UPDATE it
-    - If no listing exists -> CREATE new one
+    - If a listing exists for this (seller, product, variant) -> UPDATE it
+    - If no listing exists -> CREATE a new one
+    - Legacy rows without `variantId` are adopted only when unambiguous
     - This prevents 409 conflicts and provides better UX
     """
     # Verify product exists
@@ -5962,40 +6544,48 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     
-    seller_oid = ObjectId(user["_id"])
+    user = scope.user
+    seller_oid = ObjectId(scope.seller_id)
     product_oid = ObjectId(listing.productId)
-    
-    # Check for existing listing (unique constraint: productId + sellerId)
+
+    # Resolve the variant BEFORE selecting the listing row. One seller can hold
+    # several listings for the same product (one per variant), so a lookup on
+    # (productId, sellerId) alone can select - and then overwrite - a different
+    # variant of the same product.
+    #
+    # The variant is resolved through the shared variant service (same path as
+    # POST /api/seller/listings). Never fabricate a variant or template ID.
+    from services.product_variant_service import ProductVariantService
+    if not product.get("isActive", True):
+        raise HTTPException(status_code=400, detail="Product is not active")
+    if not product.get("specTemplateIds"):
+        raise HTTPException(status_code=400, detail="Product has no specTemplateIds")
+    try:
+        variant = await ProductVariantService(db).get_or_create_variant(
+            product_id=listing.productId,
+            attributes=listing.attributes or {}
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    variant_oid = ObjectId(variant["_id"])
+
+    # Listing identity is seller + product + variant, matching the unique index
+    # sellerId_1_productId_1_variantId_1. Ownership is unchanged: seller_oid
+    # still comes from the resolved seller scope, never from the request body.
     existing = await db.sellerListings.find_one({
         "productId": product_oid,
-        "sellerId": seller_oid
+        "sellerId": seller_oid,
+        "variantId": variant_oid,
     })
+    if existing is None:
+        existing = await _claim_legacy_listing_without_variant(
+            db, product_oid, seller_oid, variant_oid
+        )
+    # Draft creation never activates a listing. Publication is decided only by
+    # publish_listing(), which applies the centralized eligibility policy and
+    # the shared completeness rules. A direct isDraft=False request is recorded
+    # as an inactive draft; the caller must then call the explicit publish endpoint.
     
-    # If not draft, require email verification
-    if not listing.isDraft and not user.get("emailVerified", False):
-        raise HTTPException(status_code=403, detail="Email verification required to publish")
-    
-    # If not draft, require GST verification
-    if not listing.isDraft:
-        user_doc = await db.users.find_one({"_id": seller_oid})
-        gst = user_doc.get("gst", {})
-        if not gst.get("number"):
-            raise HTTPException(status_code=400, detail="GST number required to publish")
-        # SSOT: gst.status must be "verified" to publish
-        if gst.get("status") != "verified":
-            raise HTTPException(
-                status_code=403, 
-                detail=f"GST verification required. Current status: {gst.get('status', 'none')}"
-            )
-    
-    # Validate mandatory fields for publishing
-    if not listing.isDraft:
-        if not listing.images:
-            raise HTTPException(status_code=400, detail="At least 1 image required to publish")
-        if not listing.pricingSlabs:
-            raise HTTPException(status_code=400, detail="Pricing slabs required to publish")
-        if listing.quantity <= 0 or listing.moq <= 0 or listing.maxCapacity <= 0:
-            raise HTTPException(status_code=400, detail="Valid quantity, MOQ, and capacity required")
     
     # Convert pricingSlabs to pricingTiers format (SSOT schema)
     pricing_tiers = []
@@ -6016,8 +6606,10 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
     if existing:
         # UPDATE existing listing instead of returning 409
         update_data = {
-            "status": "inactive" if listing.isDraft else "active",
-            "isActive": not listing.isDraft,
+            "variantId": variant_oid,
+            "searchableAttributes": variant.get("attributes", {}),
+            # Status is deliberately NOT written on update: a legacy re-save must
+            # neither publish nor unpublish. Activation is publish_listing() only.
             "stock": listing.quantity,
             "moq": listing.moq,
             "maxCapacity": listing.maxCapacity,
@@ -6037,12 +6629,6 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
             update_data["purchase_price"] = listing.purchase_price
         if listing.selling_price is not None:
             update_data["selling_price"] = listing.selling_price
-        
-        # Update lastStockUpdate and publishedAt only if publishing
-        if not listing.isDraft:
-            update_data["lastStockUpdate"] = now
-            if not existing.get("publishedAt"):
-                update_data["publishedAt"] = now
         
         update_result = await db.sellerListings.update_one(
             {"_id": existing["_id"]},
@@ -6067,10 +6653,13 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
         # CANONICAL SSOT: ObjectId references ONLY - NO string IDs, NO denormalized names
         "productId": product_oid,
         "sellerId": seller_oid,
+        "createdBy": ObjectId(scope.actor_id) if scope.actor_id else None,
         "categoryId": category_oid,
-        # Status: "active" or "inactive" (replaces isDraft)
-        "status": "inactive" if listing.isDraft else "active",
-        "isActive": not listing.isDraft,  # SSOT: camelCase
+        "variantId": variant_oid,
+        "searchableAttributes": variant.get("attributes", {}),
+        # Drafts are always created inactive; publish_listing() activates.
+        "status": "inactive",
+        "isActive": False,  # SSOT: camelCase
         # Commercial data
         "stock": listing.quantity,
         "moq": listing.moq,
@@ -6093,8 +6682,8 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
         # Timestamps
         "createdAt": now,
         "updatedAt": now,
-        "lastStockUpdate": now if not listing.isDraft else None,
-        "publishedAt": now if not listing.isDraft else None
+        "lastStockUpdate": None,
+        "publishedAt": None
     }
     
     insert_result = await db.sellerListings.insert_one(listing_doc)
@@ -6108,13 +6697,13 @@ async def create_listing(listing: ListingCreate, user: dict = Depends(require_au
     }
 
 @api_router.get("/listings/my")
-async def get_my_listings(user: dict = Depends(require_auth)):
+async def get_my_listings(scope=Depends(require_seller_scope("manage_listings"))):
     """
     Get current user's listings from seller_listings collection.
     
     SSOT: Uses seller_listings as the single source of truth.
     """
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     
     pipeline = [
         {"$match": {"sellerId": seller_oid}},
@@ -6182,7 +6771,7 @@ async def get_my_listings(user: dict = Depends(require_auth)):
     return serialize_doc(listings)
 
 @api_router.put("/listings/{listing_id}")
-async def update_listing(listing_id: str, update: ListingUpdate, user: dict = Depends(require_auth)):
+async def update_listing(listing_id: str, update: ListingUpdate, scope=Depends(require_seller_scope("manage_listings"))):
     """
     Update a seller listing.
     
@@ -6193,7 +6782,7 @@ async def update_listing(listing_id: str, update: ListingUpdate, user: dict = De
     if not ObjectId.is_valid(listing_id):
         raise HTTPException(status_code=400, detail="Invalid listing ID format")
     
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     listing_oid = ObjectId(listing_id)
     
     # Verify listing exists and belongs to user
@@ -6262,6 +6851,7 @@ async def update_listing(listing_id: str, update: ListingUpdate, user: dict = De
         return serialize_doc(listing)
     
     update_dict["updatedAt"] = datetime.now(timezone.utc)
+    update_dict["updatedBy"] = ObjectId(scope.actor_id) if scope.actor_id else None
     
     update_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
@@ -6275,13 +6865,14 @@ async def update_listing(listing_id: str, update: ListingUpdate, user: dict = De
     return serialize_doc(updated_listing)
 
 @api_router.post("/listings/{listing_id}/update-stock")
-async def update_stock(listing_id: str, user: dict = Depends(require_auth)):
+async def update_stock(listing_id: str, scope=Depends(require_seller_scope("manage_inventory"))):
+    user = scope.user
     """
     Confirm stock values for the day (UPDATE button).
     
     SSOT: Uses seller_listings collection exclusively.
     """
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     listing_oid = ObjectId(listing_id)
     
     # Verify listing exists and belongs to user
@@ -6314,7 +6905,7 @@ async def update_stock(listing_id: str, user: dict = Depends(require_auth)):
     return {"message": "Stock updated successfully", "updatedAt": now.isoformat()}
 
 @api_router.post("/listings/{listing_id}/publish")
-async def publish_listing(listing_id: str, user: dict = Depends(require_verified_user)):
+async def publish_listing(listing_id: str, user: dict = Depends(require_verified_user), scope=Depends(require_seller_scope("manage_listings"))):
     """
     Publish a draft listing (set status to active).
     
@@ -6326,7 +6917,7 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
     
     SSOT: Uses sellerListings collection exclusively.
     """
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     listing_oid = ObjectId(listing_id)
     
     # Verify listing exists and belongs to user
@@ -6347,11 +6938,12 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
     if not gst.get("number"):
         raise HTTPException(status_code=400, detail="GST number required to publish")
     
-    # SSOT: gst.status must be "verified" to publish
-    if gst.get("status") != "verified":
+    # Apply centralized publication eligibility policy
+    from services.publication_eligibility import seller_is_publishable
+    if not seller_is_publishable(user_doc):
         raise HTTPException(
             status_code=403, 
-            detail=f"GST verification required. Current status: {gst.get('status', 'none')}"
+            detail="Seller is not eligible to publish listings"
         )
     
     # Check seller account status (fail closed: allowlist, missing/unknown denied)
@@ -6408,10 +7000,15 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
         )
     
     now = datetime.now(timezone.utc)
+    # Drafts are created with isActive=False (see create_listing). Publication
+    # policy (services/publication_eligibility.py: listing_is_publishable) requires
+    # status == "active" AND isActive is True, so publishing must set both or the
+    # listing stays publicly invisible despite a 200 response.
     publish_result = await db.sellerListings.update_one(
         {"_id": listing_oid, "sellerId": seller_oid},
         {"$set": {
             "status": "active",
+            "isActive": True,
             "publishedAt": now,
             "lastStockUpdate": now,
             "updatedAt": now
@@ -6420,17 +7017,19 @@ async def publish_listing(listing_id: str, user: dict = Depends(require_verified
     if publish_result.matched_count > 0:
         from services.seo_refresh_queue import enqueue_for_product
         await enqueue_for_product(db, listing.get("productId"), "listing_published")
+        await _refresh_seller_city_counts(db, seller_oid)
     
     return {"message": "Listing published successfully", "status": "active", "publishedAt": now.isoformat()}
 
 
 @api_router.post("/listings/{listing_id}/unpublish")
-async def unpublish_listing(listing_id: str, user: dict = Depends(require_auth)):
+async def unpublish_listing(listing_id: str, scope=Depends(require_seller_scope("manage_listings"))):
+    user = scope.user
     """
     Unpublish an active listing — sets status to 'draft'.
     The listing becomes invisible to public but remains visible to the seller.
     """
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     listing_oid = ObjectId(listing_id)
 
     listing = await db.sellerListings.find_one({
@@ -6461,13 +7060,14 @@ async def unpublish_listing(listing_id: str, user: dict = Depends(require_auth))
     if unpublish_result.matched_count > 0:
         from services.seo_refresh_queue import enqueue_for_product
         await enqueue_for_product(db, listing.get("productId"), "listing_unpublished")
+        await _refresh_seller_city_counts(db, seller_oid)
 
     logger.info(f"[SELLER] Listing {listing_id} unpublished (moved to draft) by seller {user.get('email')}")
     return {"message": "Listing moved to draft", "status": "draft"}
 
 
 @api_router.delete("/listings/{listing_id}")
-async def delete_listing(listing_id: str, user: dict = Depends(require_verified_user)):
+async def delete_listing(listing_id: str, user: dict = Depends(require_verified_user), scope=Depends(require_seller_scope("manage_listings"))):
     """
     Soft-delete a seller listing (requires email verification).
     
@@ -6477,7 +7077,7 @@ async def delete_listing(listing_id: str, user: dict = Depends(require_verified_
     
     SSOT: Uses seller_listings collection exclusively.
     """
-    seller_oid = ObjectId(user["_id"])
+    seller_oid = ObjectId(scope.seller_id)
     listing_oid = ObjectId(listing_id)
     
     # Verify listing exists and belongs to user
@@ -6507,6 +7107,7 @@ async def delete_listing(listing_id: str, user: dict = Depends(require_verified_
     if archive_result.matched_count > 0:
         from services.seo_refresh_queue import enqueue_for_product
         await enqueue_for_product(db, listing.get("productId"), "listing_archived")
+        await _refresh_seller_city_counts(db, seller_oid)
     
     # Clear any search caches to ensure deleted listing doesn't appear
     # (Enterprise search service has its own cache)
@@ -6530,10 +7131,15 @@ async def search_listings(search: SearchQuery):
     
     SSOT: Uses seller_listings collection exclusively.
     """
+    from services.publication_eligibility import (
+        product_visibility_stage,
+        publishable_seller_match,
+    )
     query_text = search.query.lower().strip()
     
     # Build search filter - SSOT: Use status="active" instead of is_draft=False
-    match_filter = {"status": "active"}
+    # Canonical public listing predicate: status active AND isActive is True.
+    match_filter = {"status": "active", "isActive": True}
     
     # Text search on product names and specifications
     if query_text:
@@ -6543,8 +7149,19 @@ async def search_listings(search: SearchQuery):
         ]
     
     if search.category_id:
-        # Get product IDs in this category
-        products = await db.products.find({"category_id": ObjectId(search.category_id)}).to_list(500)
+        # Get product IDs in this category.
+        # SSOT: products are written with `categoryId` (ObjectId); `category_id` is
+        # never written, so filtering on it returned zero products and the whole
+        # category-filtered search came back empty. The dual read below keeps the
+        # documented compatibility pattern already used by /products/by-category
+        # and admin_list_categories, so legacy rows carrying the old key survive.
+        search_cat_oid = ObjectId(search.category_id)
+        products = await db.products.find({
+            "$or": [
+                {"categoryId": search_cat_oid},
+                {"category_id": str(search.category_id)}
+            ]
+        }).to_list(500)
         product_ids = [p["_id"] for p in products]
         match_filter["productId"] = {"$in": product_ids}
     
@@ -6561,6 +7178,12 @@ async def search_listings(search: SearchQuery):
             "as": "product"
         }},
         {"$unwind": {"path": "$product", "preserveNullAndEmptyArrays": True}},
+        # Conditions 1-3 of the public policy: the product record must exist and
+        # must not be soft-deleted. Enforced with the shared filter HERE, before
+        # sorting and the $limit below, so a page is never filled by listings
+        # that can never be shown. The product's own isActive and its SEO fields
+        # are not visibility restrictions.
+        product_visibility_stage("product"),
         # SSOT: Use sellerId (ObjectId) for lookup
         {"$lookup": {
             "from": "users",
@@ -6569,14 +7192,10 @@ async def search_listings(search: SearchQuery):
             "as": "seller"
         }},
         {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
-        # Exclude deleted users' listings from search
-        {"$match": {
-            "$or": [
-                {"seller.accountStatus": {"$exists": False}},
-                {"seller.accountStatus": "active"},
-                {"seller.accountStatus": None}
-            ]
-        }},
+        # Publication policy: the seller must satisfy the full public seller policy
+        # via publishable_seller_match() (see services/publication_eligibility.py);
+        # gst.verified alone does not authorise discovery.
+        {"$match": publishable_seller_match("seller")},
         {"$lookup": {
             "from": "categories",
             "localField": "product.categoryId",
@@ -6686,6 +7305,11 @@ async def search_products_deduplicated(request: Request, search: SearchQuery):
     """
     query_text = search.query.lower().strip() if search.query else ""
     
+    from services.publication_eligibility import (
+        product_visibility_stage,
+        publishable_seller_match,
+    )
+
     # Build search filter for seller_listings - SSOT: camelCase
     match_filter = {"status": "active", "isActive": True}
     
@@ -6715,6 +7339,16 @@ async def search_products_deduplicated(request: Request, search: SearchQuery):
             "as": "seller"
         }},
         {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+        # Publication policy: the seller behind the listing must satisfy all nine
+        # public conditions (services/publication_eligibility.seller_visibility_gates),
+        # not GST alone. A missing users document never matches (the $unwind above
+        # kept it optional), and a non-Boolean gst.verified never matches.
+        # Same predicate as /api/products and /api/search; no governance field.
+        {"$match": publishable_seller_match("seller")},
+        # Conditions 1-3 of the public policy: the product record must exist and
+        # must not be soft-deleted, applied with the shared filter before the
+        # grouping, sort and $limit below.
+        product_visibility_stage("product"),
         # Lookup category info
         {"$lookup": {
             "from": "categories",
@@ -6771,10 +7405,16 @@ async def search_products_deduplicated(request: Request, search: SearchQuery):
                 }
             },
             "minPrice": {"$min": {"$arrayElemAt": ["$pricingTiers.price", 0]}},
-            "sellerCount": {"$sum": 1}
+            # Distinct eligible sellers, not listing rows: one seller with several
+            # listings for the product counts once (matches /api/products).
+            "seller_ids": {"$addToSet": "$sellerId"}
         }
     })
     
+    # sellerCount is derived from the distinct set after grouping so the field can
+    # never report a listing count under a seller-count name.
+    pipeline.append({"$set": {"sellerCount": {"$size": "$seller_ids"}}})
+
     # Sort products by seller count and minimum price
     pipeline.append({"$sort": {"sellerCount": -1, "minPrice": 1}})
     pipeline.append({"$limit": 50})
@@ -6843,6 +7483,7 @@ async def get_listing_detail(
         - 400: Invalid listing ID format
         - 404: Listing not found
     """
+    from services.publication_eligibility import publishable_seller_match
     # STEP 1: Validate ObjectId format
     try:
         listing_oid = ObjectId(listing_id)
@@ -6877,14 +7518,9 @@ async def get_listing_detail(
                 "as": "seller"
             }},
             {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
-            # Exclude deleted users' listings from access - SSOT: accountStatus
-            {"$match": {
-                "$or": [
-                    {"seller.accountStatus": {"$exists": False}},
-                    {"seller.accountStatus": "active"},
-                    {"seller.accountStatus": None}
-                ]
-            }},
+            # Public visibility: full public seller policy via publishable_seller_match().
+            # A missing seller document cannot satisfy it, so it fails closed.
+            {"$match": publishable_seller_match("seller")},
             {"$lookup": {
                 "from": "categories",
                 "localField": "product.categoryId",  # SSOT: camelCase
@@ -7082,12 +7718,12 @@ async def get_sent_enquiries(user: dict = Depends(require_auth)):
     return serialize_doc(enquiries)
 
 @api_router.get("/enquiries/received")
-async def get_received_enquiries(user: dict = Depends(require_auth)):
+async def get_received_enquiries(scope=Depends(require_seller_scope("view_enquiries"))):
     """Get enquiries received by current user (as seller)"""
     pipeline = [
-        {"$match": {"sellerId": ObjectId(user["_id"])}},
+        {"$match": {"sellerId": ObjectId(scope.seller_id)}},
         {"$lookup": {
-            "from": "listings",
+            "from": "sellerListings",
             "localField": "listingId",
             "foreignField": "_id",
             "as": "listing"
@@ -7095,7 +7731,7 @@ async def get_received_enquiries(user: dict = Depends(require_auth)):
         {"$unwind": {"path": "$listing", "preserveNullAndEmptyArrays": True}},
         {"$lookup": {
             "from": "products",
-            "localField": "listing.product_id",
+            "localField": "listing.productId",
             "foreignField": "_id",
             "as": "product"
         }},
@@ -7114,8 +7750,9 @@ async def get_received_enquiries(user: dict = Depends(require_auth)):
     return serialize_doc(enquiries)
 
 @api_router.put("/enquiries/{enquiry_id}/confirm")
-async def confirm_enquiry(enquiry_id: str, user: dict = Depends(require_auth)):
+async def confirm_enquiry(enquiry_id: str, scope=Depends(require_seller_scope("view_enquiries"))):
     """Confirm an enquiry (seller action) - with proper type handling"""
+    user = scope.user
     # CRITICAL FIX: Validate ObjectId format first
     try:
         enquiry_oid = ObjectId(enquiry_id)
@@ -7128,7 +7765,7 @@ async def confirm_enquiry(enquiry_id: str, user: dict = Depends(require_auth)):
     
     # CRITICAL FIX: Normalize both IDs to string for comparison
     seller_id = enquiry.get("sellerId")
-    user_id = user.get("_id")
+    user_id = scope.seller_id
     
     # Convert to string for safe comparison
     if isinstance(seller_id, ObjectId):
@@ -8331,6 +8968,13 @@ async def admin_create_category(
         "imageUrl": category.imageUrl,  # SSOT: camelCase - Firebase URL
         "displayOrder": category.displayOrder or 0,  # SSOT: camelCase
         "isActive": True,
+        # Decision 2 (creation-time invariant): every category is born versioned.
+        # The category-version publication gate fails closed on a missing version,
+        # so a category created without one would hide every product in it. A new
+        # category has no reliable prior version, so 1 is its starting point; only
+        # a relevant category change (services.seo_category_events) moves it on.
+        # This does NOT approve any product: approval stays with SEO validation.
+        "seoVersion": 1,
         "createdAt": now,
         "createdBy": admin["_id"],  # ObjectId
         "updatedAt": now
@@ -8489,8 +9133,9 @@ async def admin_upload_category_image(
 async def upload_product_images(
     request: Request,
     files: List[UploadFile] = File(...),
-    user: dict = Depends(require_auth)
+    scope=Depends(require_seller_scope("manage_listings"))
 ):
+    user = scope.user
     """
     Upload product images (sellers only) with automatic optimization.
     
@@ -8509,12 +9154,8 @@ async def upload_product_images(
     
     Returns: { images: ["data:image/webp;base64,..."], sizes_kb: [...] }
     """
-    # Check if user is a seller
-    if not user.get("isSeller"):
-        raise HTTPException(
-            status_code=403,
-            detail="Only sellers can upload product images"
-        )
+    # Seller admission and lifecycle are enforced by require_seller_scope.
+    # (isSeller is not authoritative: only 17 of 31 seller-role users carry it.)
     
     # Check image count
     if len(files) > MAX_IMAGES_PER_PRODUCT:
@@ -8573,8 +9214,9 @@ async def upload_product_images(
 async def upload_datasheet(
     request: Request,
     file: UploadFile = File(...),
-    user: dict = Depends(require_auth)
+    scope=Depends(require_seller_scope("manage_listings"))
 ):
+    user = scope.user
     """
     Upload a product datasheet (PDF only).
     
@@ -8583,12 +9225,8 @@ async def upload_datasheet(
     - Max 10MB file size
     - Returns base64 data URL
     """
-    # Check if user is a seller
-    if not user.get("isSeller"):
-        raise HTTPException(
-            status_code=403,
-            detail="Only sellers can upload datasheets"
-        )
+    # Seller admission and lifecycle are enforced by require_seller_scope.
+    # (isSeller is not authoritative: only 17 of 31 seller-role users carry it.)
     
     # Validate file type
     content_type = file.content_type or ''
@@ -8646,7 +9284,17 @@ async def admin_delete_category(
         raise HTTPException(status_code=404, detail="Category not found")
     
     # Check for existing products - SSOT: Use seller_listings for listing count
-    product_count = await db.products.count_documents({"category_id": category_id})
+    # SSOT: products carry `categoryId` (ObjectId). The previous filter used the
+    # never-written `category_id`, so this count was always 0 and the in-use guard
+    # could never fire. Dual read matches the documented compatibility pattern
+    # (admin_list_categories, /products/by-category).
+    category_oid = ObjectId(category_id)
+    product_count = await db.products.count_documents({
+        "$or": [
+            {"categoryId": category_oid},
+            {"category_id": str(category_id)}
+        ]
+    })
     listing_count = await db.sellerListings.count_documents({"status": {"$in": ["active", "paused", "draft"]}})
     
     if (product_count > 0 or listing_count > 0) and not force:
@@ -9980,14 +10628,10 @@ async def admin_restore_user(
         "$unset": {"deletedAt": "", "deletionReason": ""}}
     )
     
-    # SSOT: Republish user's listings using seller_listings with sellerId
-    listings_result = await db.sellerListings.update_many(
-        {"sellerId": ObjectId(user_id), "unpublishedReason": "account_deleted"},
-        {"$set": {"status": "active"}, "$unset": {"unpublishedReason": ""}}
-    )
-    if listings_result.modified_count > 0:
-        from services.seo_refresh_queue import enqueue_for_seller
-        await enqueue_for_seller(db, ObjectId(user_id), "seller_account_restored")
+    # SSOT: republish exactly the listings this account's deletion hid, through
+    # the same idempotent helper the other restore paths use.
+    await _republish_listings_after_account_restore(db, ObjectId(user_id))
+    await _refresh_seller_city_counts(db, ObjectId(user_id))
     
     logger.info(f"Admin {admin['email']} restored user account: {user_id}")
     return {"message": "User account restored successfully"}
@@ -10345,7 +10989,9 @@ async def admin_list_sellers_with_limits(
 
         # Count current usage
         panel_count = await db.panels.count_documents({"sellerId": str(user_oid)})
-        rule_count = await db.automation_rules.count_documents({"seller_id": str(user_oid)})
+        # SSOT: automation_rules stores `sellerId` as BSON ObjectId (sole writer:
+        # routers/automation_router.py create_rule). `seller_id` is never written.
+        rule_count = await db.automation_rules.count_documents({"sellerId": user_oid})
 
         results.append({
             "userId": str(user_oid),
@@ -11677,7 +12323,9 @@ async def admin_get_stats(admin: dict = Depends(require_admin)):
             "paused": await db.sellerListings.count_documents({"status": "paused"})
         },
         "requests": {
-            "pendingManufacturers": await db.manufacturer_requests.count_documents({"status": "pending"}),
+            # SSOT: manufacturer request writers use `manufacturerRequests`
+            # (manufacturers.py:376); `manufacturer_requests` never receives a write.
+            "pendingManufacturers": await db.manufacturerRequests.count_documents({"status": "pending"}),
             "pendingProducts": await db.product_requests.count_documents({"status": "pending"})
         },
         # SINGLE SOURCE OF TRUTH: All inquiry stats from inquiries collection
@@ -13068,9 +13716,16 @@ async def admin_migrate_generate_seo_slugs(admin: dict = Depends(require_admin))
             
             # Update product. A new slug is a new public URL: invalidate any prior approval
             # so the product is not public under an unvalidated URL until the worker re-approves it.
+            # The revocation rule (PENDING status, cleared errors, cleared approval
+            # binding) comes from the shared helper, not from this call site.
+            from services.seo_source_fingerprint import seo_revocation_update
             await db.products.update_one(
                 {"_id": prod["_id"]},
-                {"$set": {"slug": new_slug, "updatedAt": datetime.now(timezone.utc), "seoValidationStatus": "PENDING"}}
+                {"$set": {
+                    "slug": new_slug,
+                    "updatedAt": datetime.now(timezone.utc),
+                    **seo_revocation_update({"name": product_name}, "PENDING"),
+                }}
             )
             # The slug is the public URL: queue a refresh (never fails the migration)
             from services.seo_refresh_queue import enqueue_for_product as _enq
@@ -13554,14 +14209,17 @@ async def get_product_available_cities(product_slug: str):
     
     # Resolve product
     resolver = create_resolver(db)
-    from services.publication_eligibility import product_is_publicly_visible
-    product = await resolver.resolve_product(decoded_slug, {"_id": 1, "name": 1, "slug": 1, "seoValidationStatus": 1, "isActive": 1, "isDeleted": 1, "deletedAt": 1})
+    from services.publication_eligibility import product_is_publicly_visible, PRODUCT_VISIBILITY_PROJECTION
+    product = await resolver.resolve_product(decoded_slug, PRODUCT_VISIBILITY_PROJECTION)
     
     # Publication policy: not public -> same 404 as not found
     if not product or not product_is_publicly_visible(product):
         raise HTTPException(status_code=404, detail="Product not found")
-    from services.seo_category_events import product_is_category_current
-    if not await product_is_category_current(db, product):
+    # The category SEO version is reported, never enforced on public visibility.
+    # Condition 2: the product must have at least one active published listing
+    # whose seller has verified GST, exactly like every other public read.
+    from services.publication_eligibility import publicly_listed_product_ids
+    if product["_id"] not in await publicly_listed_product_ids(db, [product["_id"]]):
         raise HTTPException(status_code=404, detail="Product not found")
     
     # Get available cities
@@ -13651,9 +14309,14 @@ async def get_sitemap_city_pages(
         }
 
     # ===== Mode: seller-backed — original behaviour =====
-    # 1. Get top N cities by active seller volume (global)
+    # 1. Get top N cities by eligible seller volume (global).
+    # Public policy: the listing must be active AND isActive true, and the seller
+    # must satisfy all nine public conditions. Cities are ranked by DISTINCT eligible
+    # sellers, never by listing rows, so a single prolific seller cannot inflate a
+    # city into the sitemap.
+    from services.publication_eligibility import publishable_seller_match
     top_cities_pipeline = [
-        {"$match": {"status": "active"}},
+        {"$match": {"status": "active", "isActive": True}},
         {"$lookup": {
             "from": "users",
             "localField": "sellerId",
@@ -13661,11 +14324,16 @@ async def get_sitemap_city_pages(
             "as": "seller"
         }},
         {"$unwind": "$seller"},
-        {"$match": {"seller.profile.city": {"$exists": True, "$ne": None, "$ne": ""}}},
+        {"$match": publishable_seller_match("seller")},
+        # NOTE: this was the duplicate-key form {"$exists": True, "$ne": None, "$ne": ""}.
+        # Python collapsed it to {"$ne": ""}, so a null city passed the filter and
+        # produced a /in/null sitemap URL. $nin expresses both exclusions correctly.
+        {"$match": {"seller.profile.city": {"$exists": True, "$nin": [None, ""]}}},
         {"$group": {
             "_id": {"$toLower": "$seller.profile.city"},
-            "sellerCount": {"$sum": 1}
+            "sellerIds": {"$addToSet": "$sellerId"}
         }},
+        {"$set": {"sellerCount": {"$size": "$sellerIds"}}},
         {"$sort": {"sellerCount": -1}},
         {"$limit": max_cities}
     ]
@@ -13677,7 +14345,7 @@ async def get_sitemap_city_pages(
 
     # 2. For products with active listings, get (productSlug, city) combinations that exist
     pairs_pipeline = [
-        {"$match": {"status": "active"}},
+        {"$match": {"status": "active", "isActive": True}},
         {"$lookup": {
             "from": "users",
             "localField": "sellerId",
@@ -13685,7 +14353,9 @@ async def get_sitemap_city_pages(
             "as": "seller"
         }},
         {"$unwind": "$seller"},
-        {"$match": {"seller.profile.city": {"$exists": True, "$ne": None, "$ne": ""}}},
+        {"$match": publishable_seller_match("seller")},
+        # See the duplicate-key note above: $nin is required to exclude both null and "".
+        {"$match": {"seller.profile.city": {"$exists": True, "$nin": [None, ""]}}},
         {"$addFields": {
             "cityLower": {"$toLower": "$seller.profile.city"}
         }},
@@ -13699,7 +14369,9 @@ async def get_sitemap_city_pages(
         {"$unwind": "$product"},
         {"$match": {
             "product.isActive": {"$ne": False},
-            "product.slug": {"$exists": True, "$ne": None, "$ne": ""}
+            # $nin, not the duplicate-key {"$ne": None, "$ne": ""} form: that collapsed
+            # to {"$ne": ""} and let a null slug through into a /products/null URL.
+            "product.slug": {"$exists": True, "$nin": [None, ""]}
         }},
         {"$group": {
             "_id": {
@@ -13777,6 +14449,23 @@ async def admin_seo_refresh_queue_health(admin: dict = Depends(require_admin)):
     }
 
 
+@api_router.get("/admin/publication/health")
+async def admin_publication_health(admin: dict = Depends(require_admin)):
+    """
+    Admin-only publication health. READ-ONLY.
+
+    Returns the histogram of products by their first failing publication gate
+    (seo_backfill.publication_ineligibility_reasons) and the current
+    category-version coverage. Both are produced by
+    services.publication_decision, the same decision every public surface uses,
+    so this endpoint can explain a hidden product without reading code.
+    Aggregates only: no product names, seller identities, payloads or error text.
+    """
+    from services.publication_decision import health_report
+
+    return await health_report(db)
+
+
 @api_router.post("/internal/seo/revalidate-product/{product_id}")
 async def internal_revalidate_product_seo(product_id: str, request: Request):
     """
@@ -13826,13 +14515,17 @@ async def admin_bulk_regenerate_seo(
         desc = product.get("seoDescription") or ""
         content = product.get("seoContent") or ""
         slug = product.get("slug") or ""
-        if not title or len(title) < 30:
+        # Same predicate the publication path uses. This endpoint used to keep
+        # its own weaker rule (title <30 here, <50 in the worker; content <400
+        # here, <600 there), so a product could be "fresh" for one caller and
+        # stale for another.
+        if seo_service.title_needs_regeneration(title):
             return True, "weak title"
         if not desc or len(desc) < 120:
             return True, "weak description"
         if not content:
             return True, "missing content"
-        if len(content.split()) < 400:
+        if seo_service.count_seo_content_words(content) < seo_service.SEO_CONTENT_WORD_MIN:
             return True, "short content"
         if "frequently asked" not in content.lower() and "faq" not in content.lower():
             return True, "missing FAQ"
@@ -13870,8 +14563,19 @@ async def admin_bulk_regenerate_seo(
             from services.seller_stats_service import fetch_product_seller_stats
             seller_stats = await fetch_product_seller_stats(db, product_id)
             seller_count = seller_stats["sellerCount"]
+            # Public policy for stored SEO copy: an eligible listing is active AND
+            # isActive true AND its seller has users.gst.verified true. A paused
+            # or unverified-seller listing must not set the advertised price or
+            # contribute a city to the stored copy.
+            from services.publication_eligibility import publishable_seller_match
             price_agg = await db.sellerListings.aggregate([
-                {"$match": {"productId": product_id, "status": "active"}},
+                {"$match": {"productId": product_id, "status": "active", "isActive": True}},
+                {"$lookup": {
+                    "from": "users", "localField": "sellerId",
+                    "foreignField": "_id", "as": "seller"
+                }},
+                {"$unwind": "$seller"},
+                {"$match": publishable_seller_match("seller")},
                 {"$group": {
                     "_id": None,
                     "minPrice": {"$min": {"$min": "$pricingTiers.pricePerUnit"}},
@@ -13884,12 +14588,13 @@ async def admin_bulk_regenerate_seo(
 
             # Available cities
             cities_agg = await db.sellerListings.aggregate([
-                {"$match": {"productId": product_id, "status": "active"}},
+                {"$match": {"productId": product_id, "status": "active", "isActive": True}},
                 {"$lookup": {
                     "from": "users", "localField": "sellerId",
                     "foreignField": "_id", "as": "seller"
                 }},
-                {"$unwind": {"path": "$seller", "preserveNullAndEmptyArrays": True}},
+                {"$unwind": "$seller"},
+                {"$match": publishable_seller_match("seller")},
                 {"$group": {"_id": {"$ifNull": ["$seller.profile.city", None]}}},
                 {"$match": {"_id": {"$ne": None}}},
                 {"$limit": 20}
@@ -14096,7 +14801,13 @@ async def _REMOVED_admin_populate_listing_locations_temp(admin: dict = Depends(r
 
 @api_router.post("/admin/users/sync-firebase-mongo")
 async def admin_sync_firebase_mongo_users(
-    dry_run: bool = Query(False, description="Preview without writing"),
+    dry_run: bool = Query(
+        True,
+        description=(
+            "Preview without writing. Defaults to true: pass dry_run=false to "
+            "apply changes."
+        ),
+    ),
     admin: dict = Depends(require_admin),
 ):
     """
@@ -14107,9 +14818,11 @@ async def admin_sync_firebase_mongo_users(
       - Adds role "seller" for users with businessName OR active listings.
       - Sets isSeller and backfills sellerSlug (slugify(businessName)) for sellers.
       - isVerified is reset to gst.verified === true (never uses emailVerified).
-      - Normalises status field to "active" and removes redundant flags.
+      - Normalises status when missing or stale; NEVER removes accountStatus or
+        isActive, which the public seller eligibility policy reads.
 
-    Safe to call repeatedly.
+    Safe to call repeatedly. Dry-run (preview) is the default: pass
+    ?dry_run=false to write.
     """
     from scripts.sync_firebase_mongo_users import sync_users
 
@@ -14192,7 +14905,7 @@ app.include_router(api_router)
 # Phase: Enterprise-grade product pages with structured search
 
 from routers.enterprise_products import create_enterprise_product_router
-enterprise_product_router = create_enterprise_product_router(db)
+enterprise_product_router = create_enterprise_product_router(db, require_admin)
 app.include_router(enterprise_product_router, prefix="/api")
 
 # Phase: Subscription Payment Router
@@ -14211,7 +14924,9 @@ app.include_router(b2b_admin_router, prefix="/api")
 # Phase 2: Seller-controlled product management
 
 from seller_products import create_seller_router
-seller_router = create_seller_router(db, require_auth, require_verified_seller)
+seller_router = create_seller_router(
+    db, require_auth, require_verified_seller, require_seller_account=require_seller_account
+)
 app.include_router(seller_router, prefix="/api")
 
 # ================== MANUFACTURER & REQUEST ROUTER ==================
@@ -14245,10 +14960,17 @@ from routers.admin_governance_router import create_admin_governance_router
 admin_governance_router = create_admin_governance_router(db, require_admin)
 app.include_router(admin_governance_router, prefix="/api")
 
+# ================== ADMIN SCHEMA SYNCHRONIZATION ROUTER ==================
+# Centralized schema evolution: detect -> admin approval -> dry-run -> migrate.
+# Mounted with the same require_admin guard as every other admin router.
+from routers.schema_sync_router import create_schema_sync_router
+schema_sync_router = create_schema_sync_router(db, require_admin)
+app.include_router(schema_sync_router, prefix="/api")
+
 # ================== ENTERPRISE SEARCH ROUTER ==================
 # Intelligent search with unit normalization, synonyms, geo-filtering
 from routers.enterprise_search_router import create_enterprise_search_router
-enterprise_search_router = create_enterprise_search_router(db)
+enterprise_search_router = create_enterprise_search_router(db, require_admin=require_admin)
 app.include_router(enterprise_search_router, prefix="/api")
 
 # ================== REVIEWS ROUTER ==================

@@ -14,15 +14,103 @@ ARCHITECTURE:
 - Trust-building location system
 """
 
+import asyncio
 import logging
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Set, Tuple
 from dataclasses import dataclass
 from bson import ObjectId
 from datetime import datetime, timezone
 
 from services.pincode_geocode_service import geocode_service, GeoLocation, MAJOR_CITY_COORDINATES, STATE_COORDINATES
+from services.publication_eligibility import publishable_seller_match
+from services.seller_city import normalized_text_expr, resolve_seller_city, seller_city_expr
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Canonical seller location + public eligibility
+# ---------------------------------------------------------------------------
+# Buyer-facing location discovery applies the SAME rule as product discovery
+# (services.publication_eligibility): a listing satisfies status == "active" and
+# isActive is True, its seller document exists in `users`, and that seller
+# satisfies all nine public conditions (`seller_visibility_gates`, via
+# `publishable_seller_match`). `sellerStatus` is not read; governance blocks and
+# account lifecycle state are.
+#
+# The location itself is the SELLER's canonical city/state
+# (services.seller_city: users.profile.city, trimmed+lowercased, with top-level
+# users.city only as a fallback for legacy records). Listing-level city/state is
+# never an authority, so one seller can never be counted in two cities.
+
+
+def normalize_state(value: Any) -> str:
+    """Trim and lowercase a state value. Non-strings and blanks become ''."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
+
+
+def resolve_seller_state(seller: Optional[Dict[str, Any]]) -> str:
+    """Canonical normalized state for a seller document ('' when none).
+
+    Mirrors ``resolve_seller_city``: ``profile.state`` first, top-level
+    ``state`` as the legacy fallback. Without the fallback a legacy seller whose
+    city resolves from the top level would keep a city but lose its state, and
+    would silently drop out of every state-grouped count.
+    """
+    if not seller:
+        return ""
+    profile = seller.get("profile") or {}
+    canonical = normalize_state(
+        profile.get("state") if isinstance(profile, dict) else None
+    )
+    if canonical:
+        return canonical
+    return normalize_state(seller.get("state"))
+
+
+def seller_state_expr(seller_path: str = "$seller") -> Dict[str, Any]:
+    """Aggregation expression: normalized canonical seller state, or ''.
+
+    Same shape and safety properties as ``seller_city_expr`` (it reuses the
+    shared ``normalized_text_expr``): non-strings and nulls become '' rather
+    than failing the pipeline.
+    """
+    profile_state = normalized_text_expr(f"{seller_path}.profile.state")
+    top_state = normalized_text_expr(f"{seller_path}.state")
+    return {"$cond": [
+        {"$gt": [{"$strLenCP": profile_state}, 0]},
+        profile_state,
+        top_state,
+    ]}
+
+
+def _eligible_listing_stages() -> List[Dict[str, Any]]:
+    """Pipeline prefix shared by every location count.
+
+    Active listing -> seller join (inner: a listing with no seller document is
+    dropped) -> the central seller policy (the nine public conditions).
+    """
+    return [
+        {"$match": {"status": "active", "isActive": True}},
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller",
+        }},
+        {"$unwind": "$seller"},
+        {"$match": publishable_seller_match("seller")},
+    ]
+
+
+def _canonical_location_stages() -> List[Dict[str, Any]]:
+    """Add the canonical seller city/state after ``_eligible_listing_stages``."""
+    return [{"$addFields": {
+        "sellerCity": seller_city_expr("$seller"),
+        "sellerState": seller_state_expr("$seller"),
+    }}]
 
 
 @dataclass
@@ -47,116 +135,389 @@ class SellerLocationService:
     - Maintains activeSellerCities collection
     """
     
+    # Sibling collection used to build the replacement city snapshot before it
+    # is swapped into place. Same database, so the swap is one metadata
+    # operation; it carries only the `_id` index, exactly like the live
+    # collection, so a rebuild neither creates nor drops an index.
+    REBUILD_TEMP_COLLECTION = "activeSellerCities_rebuild_tmp"
+
     def __init__(self, db):
         self.db = db
-    
+        # Two rebuilds running in the same process would share the sibling
+        # collection below: the second run drops the first run's verified
+        # snapshot before the first has swapped it in. Serialise them in this
+        # process. (Rebuilds from separate processes are not coordinated; each
+        # swap is atomic, so the collection still ends on one complete
+        # snapshot, never a mix.)
+        self._rebuild_lock = asyncio.Lock()
+
     # ==================== ACTIVE SELLER CITIES ====================
     
     async def update_seller_city(self, city: str, state: str, increment: int = 1):
         """
-        Update seller count for a city.
-        Called when seller creates/deletes listing.
-        
-        Args:
-            city: City name
-            state: State name
-            increment: +1 for new listing, -1 for deleted
+        Recompute the seller count for one city.
+
+        Kept under its original name and signature for the existing publish
+        call site, but it no longer increments: `increment` is ignored and the
+        stored count is recomputed from the same definition the rebuild uses
+        (DISTINCT sellers with at least one active listing, located by the
+        seller's own profile city/state).
+
+        Incrementing could not be made idempotent: a repeated publish inflated
+        the count, and unpublish, archive and account deletion never decremented
+        it at all, so the stored count drifted away from both the rebuild and
+        what the dropdown advertised.
         """
-        if not city or not state:
-            return
-        
-        city_normalized = city.strip().title()
-        state_normalized = state.strip().title()
-        
-        # Get coordinates
-        coords = None
-        location = geocode_service.get_coordinates_by_city(city_normalized)
-        if location:
-            coords = [location.longitude, location.latitude]  # GeoJSON format
-        
-        await self.db.activeSellerCities.update_one(
-            {"city": city_normalized, "state": state_normalized},
-            {
-                "$inc": {"sellerCount": increment},
-                "$set": {
-                    "coordinates": coords,
-                    "updatedAt": datetime.now(timezone.utc)
-                },
-                "$setOnInsert": {
-                    "city": city_normalized,
-                    "state": state_normalized,
-                    "createdAt": datetime.now(timezone.utc)
-                }
-            },
-            upsert=True
+        await self.refresh_city_counts([(city, state)])
+
+    @staticmethod
+    def _city_key(city, state) -> Tuple[str, str]:
+        """Normalised identity of a city record - the same one the rebuild uses."""
+        return (
+            city.strip().title() if isinstance(city, str) else "",
+            state.strip().title() if isinstance(state, str) else "",
         )
-        
-        # Remove if count drops to 0 or below
-        await self.db.activeSellerCities.delete_many({"sellerCount": {"$lte": 0}})
-    
-    async def rebuild_active_seller_cities(self):
+
+    async def _count_distinct_sellers_in_city(self, city: str, state: str) -> int:
+        """Distinct PUBLICLY ELIGIBLE sellers in one city - the rebuild's definition.
+
+        One rule, the same one product discovery uses: an active, active-flagged
+        listing whose seller exists and whose ``gst.verified`` is the Boolean
+        true, located by the seller's own canonical city/state. Two listings or
+        five variants from one seller count once. Governance, subscription,
+        profile completion, product lifecycle and SEO state are NOT conditions.
         """
-        Rebuild the activeSellerCities collection from scratch.
-        Run this as a maintenance task.
-        """
-        logger.info("Rebuilding activeSellerCities collection...")
-        
-        # Clear existing
-        await self.db.activeSellerCities.delete_many({})
-        
-        # Aggregate from sellerListings
+        city_key, state_key = self._city_key(city, state)
+        if not city_key or not state_key:
+            return 0
         pipeline = [
-            {"$match": {"isActive": True, "status": "active"}},
-            {"$lookup": {
-                "from": "users",
-                "localField": "sellerId",
-                "foreignField": "_id",
-                "as": "seller"
-            }},
-            {"$unwind": "$seller"},
-            {"$group": {
-                "_id": {
-                    "city": "$seller.profile.city",
-                    "state": "$seller.profile.state"
-                },
-                "sellerCount": {"$sum": 1},
-                "sellerIds": {"$addToSet": "$sellerId"}
-            }},
+            *_eligible_listing_stages(),
+            *_canonical_location_stages(),
             {"$match": {
-                "_id.city": {"$ne": None},
-                "_id.state": {"$ne": None}
-            }}
+                "sellerCity": city_key.lower(),
+                "sellerState": state_key.lower(),
+            }},
+            {"$group": {"_id": "$sellerId"}},
+            {"$count": "total"},
         ]
-        
-        results = await self.db.sellerListings.aggregate(pipeline).to_list(None)
-        
-        for r in results:
-            city = r["_id"]["city"]
-            state = r["_id"]["state"]
-            
-            if city and state:
-                city_normalized = city.strip().title()
-                state_normalized = state.strip().title()
-                
-                # Get coordinates
-                coords = None
-                location = geocode_service.get_coordinates_by_city(city_normalized)
-                if location:
-                    coords = [location.longitude, location.latitude]
-                
-                await self.db.activeSellerCities.insert_one({
-                    "city": city_normalized,
-                    "state": state_normalized,
-                    "sellerCount": len(r["sellerIds"]),
-                    "coordinates": coords,
-                    "createdAt": datetime.now(timezone.utc),
-                    "updatedAt": datetime.now(timezone.utc)
-                })
-        
-        count = await self.db.activeSellerCities.count_documents({})
+        rows = await self.db.sellerListings.aggregate(pipeline).to_list(1)
+        return int(rows[0]["total"]) if rows else 0
+
+    async def _count_pan_india_sellers(self) -> int:
+        """Distinct PUBLICLY ELIGIBLE sellers across all of India.
+
+        Same rule as every city count, without a location filter. Used by the
+        "Pan India" suggestion, which previously advertised a raw listing count
+        (including inactive and unverified sellers).
+        """
+        pipeline = [
+            *_eligible_listing_stages(),
+            {"$group": {"_id": "$sellerId"}},
+            {"$count": "total"},
+        ]
+        rows = await self.db.sellerListings.aggregate(pipeline).to_list(1)
+        return int(rows[0]["total"]) if rows else 0
+
+    async def refresh_city_counts(self, pairs) -> None:
+        """Recompute and store the count for each (city, state) pair given.
+
+        Idempotent by construction: the stored value is derived from the current
+        listings, never adjusted by a delta, so a repeated event cannot inflate
+        it and no count can go negative. A pair with no sellers any more has its
+        record removed; only the records for the pairs being refreshed are
+        touched. Records already in the collection are matched on the normalised
+        identity, so a legacy un-normalised row is corrected rather than
+        duplicated.
+        """
+        wanted = {self._city_key(city, state) for city, state in pairs}
+        wanted = {pair for pair in wanted if pair[0] and pair[1]}
+        if not wanted:
+            return
+
+        now = datetime.now(timezone.utc)
+        existing = await self.db.activeSellerCities.find({}).to_list(None)
+        for city, state in sorted(wanted):
+            count = await self._count_distinct_sellers_in_city(city, state)
+            matching = [
+                doc for doc in existing
+                if self._city_key(doc.get("city"), doc.get("state")) == (city, state)
+            ]
+
+            if count <= 0:
+                if matching:
+                    await self.db.activeSellerCities.delete_many(
+                        {"_id": {"$in": [doc["_id"] for doc in matching]}}
+                    )
+                continue
+
+            coordinates = None
+            location = geocode_service.get_coordinates_by_city(city)
+            if location:
+                coordinates = [location.longitude, location.latitude]
+            values = {
+                "city": city,
+                "state": state,
+                "sellerCount": count,
+                "coordinates": coordinates,
+                "updatedAt": now,
+            }
+
+            if matching:
+                await self.db.activeSellerCities.update_one(
+                    {"_id": matching[0]["_id"]}, {"$set": values}
+                )
+                duplicates = [doc["_id"] for doc in matching[1:]]
+                if duplicates:
+                    await self.db.activeSellerCities.delete_many(
+                        {"_id": {"$in": duplicates}}
+                    )
+            else:
+                await self.db.activeSellerCities.insert_one(
+                    {**values, "createdAt": now}
+                )
+
+    async def refresh_counts_for_seller(self, seller_oid, previous=None) -> None:
+        """Recompute the counter for a seller's city (and their previous one).
+
+        `previous` carries the old (city, state) pairs when a seller's tracked
+        location changes, so the city they left is recomputed too. A failure is
+        logged and swallowed: a city counter must never break the business
+        operation that triggered it.
+        """
+        seller = await self.db.users.find_one(
+            {"_id": seller_oid},
+            {"profile.city": 1, "profile.state": 1, "city": 1, "state": 1},
+        )
+        # Canonical location, so a legacy seller whose only city is the top-level
+        # field still refreshes the right record instead of being skipped.
+        pairs = [(resolve_seller_city(seller), resolve_seller_state(seller))]
+        pairs.extend(previous or [])
+        try:
+            await self.refresh_city_counts(pairs)
+        except Exception as exc:  # noqa: BLE001 - never break the caller
+            logger.warning(
+                "activeSellerCities refresh failed for seller %s: %s", seller_oid, exc
+            )
+    
+    async def rebuild_active_seller_cities(self, allow_empty: bool = False) -> int:
+        """
+        Rebuild the activeSellerCities collection without ever exposing a partial
+        snapshot.
+
+        The replacement snapshot is aggregated into memory and published
+        separately; the live collection is replaced only once the replacement is
+        complete and verified. On any failure the live collection keeps exactly
+        what it held before (never empty, never half rebuilt).
+
+        Args:
+            allow_empty: publish an empty snapshot even though the live
+                collection is not empty. Refused by default, because an empty
+                aggregation is far more likely to be a broken join than a real
+                "no sellers anywhere" outcome.
+        """
+        logger.info("Rebuilding activeSellerCities (build-then-swap)...")
+
+        async with self._rebuild_lock:
+            return await self._rebuild_active_seller_cities_locked(allow_empty)
+
+    async def _rebuild_active_seller_cities_locked(self, allow_empty: bool) -> int:
+        documents = await self._build_active_city_documents()
+
+        if not documents and not allow_empty:
+            current = await self.db.activeSellerCities.count_documents({})
+            if current:
+                raise RuntimeError(
+                    "Rebuild produced no cities while activeSellerCities holds "
+                    f"{current} records. Refusing to replace live data; pass "
+                    "allow_empty=True to publish an empty snapshot."
+                )
+
+        count = await self._swap_in_active_city_snapshot(documents)
         logger.info(f"Rebuilt activeSellerCities: {count} cities with active sellers")
         return count
-    
+
+    async def _build_active_city_documents(self) -> List[Dict[str, Any]]:
+        """
+        Build the replacement city snapshot in memory. Reads only, never writes.
+
+        COUNT SEMANTICS (the one definition the rebuild applies):
+        `sellerCount` is the number of DISTINCT PUBLICLY ELIGIBLE SELLERS with an
+        active listing in the city, located by the seller's own canonical
+        city/state. It is not a listing count: two listings from one seller in
+        one city count once, and five variants of one product count once.
+
+        Eligibility is the central public policy
+        (services.publication_eligibility): the seller document must exist and
+        its ``gst.verified`` must be the Boolean true. An unverified seller is
+        therefore not advertised to buyers as a supplier in that city, which is
+        the same conclusion every product discovery path reaches. This matches
+        the distinct-seller definition the public product cards use
+        (services/seller_stats_service.py) and what the dropdown and
+        `check_sellers_in_location` advertise to buyers.
+        """
+        pipeline = [
+            *_eligible_listing_stages(),
+            *_canonical_location_stages(),
+            {"$match": {
+                "sellerCity": {"$nin": ["", None]},
+                "sellerState": {"$nin": ["", None]},
+            }},
+            {"$group": {
+                "_id": {"city": "$sellerCity", "state": "$sellerState"},
+                "sellerIds": {"$addToSet": "$sellerId"},
+            }},
+        ]
+
+        results = await self.db.sellerListings.aggregate(pipeline).to_list(None)
+
+        # Merge on the NORMALISED (city, state) pair. Raw profile values differ
+        # in case and spacing between sellers ("pune", " Pune"), and one city
+        # must end up as exactly one record, so the normalised key is the
+        # identity here and the seller-id sets are unioned per key.
+        merged: Dict[Tuple[str, str], Set[Any]] = {}
+        for r in results:
+            city = (r["_id"].get("city") or "").strip().title()
+            state = (r["_id"].get("state") or "").strip().title()
+            if not city or not state:
+                continue
+            merged.setdefault((city, state), set()).update(r.get("sellerIds") or [])
+
+        now = datetime.now(timezone.utc)
+        documents: List[Dict[str, Any]] = []
+        for city, state in sorted(merged):
+            coords = None
+            location = geocode_service.get_coordinates_by_city(city)
+            if location:
+                coords = [location.longitude, location.latitude]
+            documents.append({
+                "city": city,
+                "state": state,
+                "sellerCount": len(merged[(city, state)]),
+                "coordinates": coords,
+                "createdAt": now,
+                "updatedAt": now,
+            })
+        return documents
+
+    async def _swap_in_active_city_snapshot(self, documents: List[Dict[str, Any]]) -> int:
+        """
+        Publish a fully built snapshot into activeSellerCities.
+
+        Strategy: write the snapshot to a sibling collection in the same
+        database, verify it, then swap it into place with a single
+        `renameCollection` with `dropTarget: true`. That swap is one metadata
+        operation, so readers see either the old snapshot or the new one, never
+        a mix. The sibling carries only the `_id` index, exactly like the live
+        collection, so a rebuild creates or drops no index.
+
+        If `renameCollection` is unavailable on the deployment (permissions or
+        a topology that refuses it), the swap falls back to a copy that
+        snapshots the live documents first and restores them if the copy fails.
+        """
+        live = self.db.activeSellerCities
+        temp_name = self.REBUILD_TEMP_COLLECTION
+        temp = self.db[temp_name]
+
+        # A stale sibling from an interrupted run is discarded here. The live
+        # collection is not touched by this cleanup.
+        try:
+            await temp.drop()
+        except Exception as drop_error:  # pragma: no cover - defensive
+            logger.warning(f"Could not drop stale {temp_name}: {drop_error}")
+
+        try:
+            if documents:
+                await temp.insert_many(documents, ordered=True)
+            written = await temp.count_documents({})
+            if written != len(documents):
+                raise RuntimeError(
+                    "replacement snapshot incomplete: "
+                    f"wrote {written} of {len(documents)} city records"
+                )
+        except Exception:
+            # Never publish a partial snapshot. The live collection was never
+            # touched, so it still holds the previous complete snapshot.
+            try:
+                await temp.drop()
+            except Exception:  # pragma: no cover - defensive
+                pass
+            raise
+
+        try:
+            await self._rename_collection(temp_name, live.name)
+        except Exception as rename_error:
+            logger.warning(
+                "renameCollection swap unavailable (%s); using the "
+                "rollback-protected copy instead", rename_error,
+            )
+            await self._copy_snapshot_with_rollback(documents, temp)
+
+        return await live.count_documents({})
+
+    async def _rename_collection(self, source: str, target: str) -> None:
+        """Swap `source` into `target` in one metadata operation.
+
+        `renameCollection` is an admin-database command; `dropTarget: true`
+        drops the previous target as part of the same operation, so readers see
+        the old snapshot or the new one, never a mix.
+        """
+        await self.db.client.get_database("admin").command({
+            "renameCollection": f"{self.db.name}.{source}",
+            "to": f"{self.db.name}.{target}",
+            "dropTarget": True,
+        })
+
+    async def _copy_snapshot_with_rollback(
+        self, documents: List[Dict[str, Any]], temp
+    ) -> None:
+        """
+        Fallback publish path for deployments that refuse `renameCollection`.
+
+        The previous live snapshot is read first and restored verbatim if
+        anything fails, so a failure leaves the collection exactly as it was.
+        The verified replacement is kept in the sibling collection when even the
+        restore fails, so no data is lost.
+        """
+        live = self.db.activeSellerCities
+        previous = await live.find({}).to_list(None)
+
+        try:
+            await live.delete_many({})
+            if documents:
+                await live.insert_many(documents, ordered=True)
+            written = await live.count_documents({})
+            if written != len(documents):
+                raise RuntimeError(
+                    "replacement snapshot incomplete: "
+                    f"wrote {written} of {len(documents)} city records"
+                )
+        except Exception as copy_error:
+            try:
+                await live.delete_many({})
+                if previous:
+                    await live.insert_many(previous, ordered=False)
+            except Exception as rollback_error:
+                logger.error(
+                    "activeSellerCities rebuild failed AND the restore failed; "
+                    "the verified replacement is retained in %s. live error=%s "
+                    "restore error=%s",
+                    temp.name, copy_error, rollback_error,
+                )
+                raise RuntimeError(
+                    f"rebuild failed ({copy_error}) and the previous snapshot "
+                    f"could not be restored ({rollback_error}); the verified "
+                    f"replacement is retained in {temp.name}"
+                ) from copy_error
+            logger.error(
+                "activeSellerCities rebuild failed (%s); previous snapshot "
+                "restored, live collection unchanged", copy_error,
+            )
+            raise copy_error
+
+        try:
+            await temp.drop()
+        except Exception:  # pragma: no cover - defensive
+            pass
     async def get_cities_with_sellers(self, limit: int = 20) -> List[Dict[str, Any]]:
         """
         Get all cities with active sellers (no query required).
@@ -218,11 +579,16 @@ class SellerLocationService:
             suggestions.extend(state_suggestions)
         
         # 4. Add Pan India option if query matches
-        if include_pan_india and 'pan' in query_lower or 'india' in query_lower or 'all' in query_lower:
+        # `and` binds tighter than `or`, so the original single-expression form
+        # evaluated as `(include_pan_india and 'pan' in q) or 'india' in q or
+        # 'all' in q` — the opt-out was bypassed for "india" and "all".
+        if include_pan_india and any(
+            term in query_lower for term in ("pan", "india", "all")
+        ):
             suggestions.append(LocationSuggestion(
                 label="Pan India (All Locations)",
                 type="pan_india",
-                seller_count=await self.db.sellerListings.count_documents({"isActive": True})
+                seller_count=await self._count_pan_india_sellers(),
             ))
         
         # Deduplicate and sort by seller count
@@ -244,37 +610,30 @@ class SellerLocationService:
         
         # Find cities with matching pincodes in seller data
         pipeline = [
-            {"$match": {
-                "isActive": True,
-                "status": "active"
-            }},
-            {"$lookup": {
-                "from": "users",
-                "localField": "sellerId",
-                "foreignField": "_id",
-                "as": "seller"
-            }},
-            {"$unwind": "$seller"},
+            *_eligible_listing_stages(),
             {"$match": {
                 "seller.profile.pincode": {"$regex": f"^{query}"}
             }},
+            *_canonical_location_stages(),
             {"$group": {
                 "_id": {
                     "pincode": "$seller.profile.pincode",
-                    "city": "$seller.profile.city",
-                    "state": "$seller.profile.state"
+                    "city": "$sellerCity",
+                    "state": "$sellerState",
                 },
-                "count": {"$sum": 1}
+                "sellerIds": {"$addToSet": "$sellerId"},
             }},
-            {"$limit": limit}
+            {"$project": {"sellerCount": {"$size": "$sellerIds"}}},
+            {"$sort": {"sellerCount": -1, "_id.pincode": 1}},
+            {"$limit": limit},
         ]
-        
+
         results = await self.db.sellerListings.aggregate(pipeline).to_list(limit)
-        
+
         for r in results:
             pincode = r["_id"]["pincode"]
-            city = r["_id"]["city"]
-            state = r["_id"]["state"]
+            city = (r["_id"].get("city") or "").strip().title()
+            state = (r["_id"].get("state") or "").strip().title()
             
             if pincode:
                 # Get coordinates from pincode
@@ -288,7 +647,7 @@ class SellerLocationService:
                     state=state,
                     pincode=pincode,
                     coordinates=coords,
-                    seller_count=r["count"]
+                    seller_count=r["sellerCount"],
                 ))
         
         return suggestions
@@ -323,27 +682,27 @@ class SellerLocationService:
         # 2. Also search directly in seller listings (in case activeSellerCities is stale)
         # This ensures new sellers' locations show up immediately
         listings_pipeline = [
-            {"$match": {
-                "isActive": True,
-                "$or": [
-                    {"city": {"$regex": query, "$options": "i"}},
-                    {"state": {"$regex": query, "$options": "i"}}
-                ]
-            }},
+            *_eligible_listing_stages(),
+            *_canonical_location_stages(),
+            {"$match": {"$or": [
+                {"sellerCity": {"$regex": query, "$options": "i"}},
+                {"sellerState": {"$regex": query, "$options": "i"}},
+            ]}},
+            {"$match": {"sellerCity": {"$nin": ["", None]}}},
             {"$group": {
-                "_id": {"city": "$city", "state": "$state"},
-                "count": {"$sum": 1}
+                "_id": {"city": "$sellerCity", "state": "$sellerState"},
+                "sellerIds": {"$addToSet": "$sellerId"},
             }},
-            {"$match": {"_id.city": {"$ne": None}}},
-            {"$sort": {"count": -1}},
-            {"$limit": limit}
+            {"$project": {"sellerCount": {"$size": "$sellerIds"}}},
+            {"$sort": {"sellerCount": -1, "_id.city": 1}},
+            {"$limit": limit},
         ]
         
         listing_cities = await self.db.sellerListings.aggregate(listings_pipeline).to_list(limit)
         
         for lc in listing_cities:
-            city = lc["_id"]["city"]
-            state = lc["_id"]["state"]
+            city = (lc["_id"].get("city") or "").strip().title()
+            state = (lc["_id"].get("state") or "").strip().title()
             city_key = (city, state)
             
             if city and state and city_key not in seen_cities:
@@ -362,7 +721,7 @@ class SellerLocationService:
                     city=city,
                     state=state,
                     coordinates=coords,
-                    seller_count=lc["count"]
+                    seller_count=lc["sellerCount"],
                 ))
         
         return suggestions
