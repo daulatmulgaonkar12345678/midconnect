@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
 import { notFound } from 'next/navigation';
+import { decideCityPageCanonical } from '@/lib/seoIndexability';
 import { canonicalSelfUrl } from '@/lib/siteUrl';
 
 const SUPPORTED_INTENTS = ['price', 'buy', 'suppliers', 'wholesale', 'cheap'] as const;
@@ -21,28 +22,39 @@ export async function generateMetadata({ params }: IntentCityPageProps): Promise
   const data = await fetchCityData(slug, city, intent);
   if (!data) return { title: 'Product Not Found | UdyogConnect', robots: { index: false, follow: false } };
 
-  // Self-canonical for intent+city pages — index ONLY if content is unique (handled via template variation on backend).
-  // Fallback to main product page canonical if the backend indicates low uniqueness (future extension).
-  // Batch 2: re-anchor on the approved apex origin — cached payloads fetched
-  // before the backend apex switch can still carry the www host.
-  const pageUrl = canonicalSelfUrl(
-    data.seo?.pageUrl,
+  // P4 (2026-12-19): the "future extension" named in the old comment is now
+  // in place — the backend publishes `seo.indexEligible` per page.
+  //
+  // Intent pages are the most template-identical surface on the site (same
+  // body, a different title word). Only a page the backend marks eligible —
+  // real local supply AND a real price anchor — self-canonicalises and is
+  // indexable. Everything else canonicalises onto the product page with
+  // `noindex, follow`: still HTTP 200, still usable, not a doorway.
+  const { canonical, index } = decideCityPageCanonical(
+    data.seo,
     `/products/${slug}/${intent}/in/${city}`,
+    slug,
   );
+  // Final safety net: re-anchor the chosen canonical on the approved apex
+  // origin, so a stale cached payload can never leak the retired www host
+  // into canonical or og:url.
+  const pageCanonical = canonicalSelfUrl(canonical, `/products/${slug}/${intent}/in/${city}`);
 
   return {
     title: data.seo?.title,
     description: data.seo?.description,
-    alternates: { canonical: pageUrl },
+    alternates: { canonical: pageCanonical },
     openGraph: {
       title: data.seo?.title,
       description: data.seo?.description,
-      url: pageUrl,
+      url: pageCanonical,
       siteName: 'UdyogConnect',
       type: 'website',
       locale: 'en_IN',
     },
-    robots: { index: true, follow: true },
+    robots: index
+      ? { index: true, follow: true }
+      : { index: false, follow: true },
   };
 }
 

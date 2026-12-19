@@ -361,24 +361,72 @@ const CITY_PAYLOAD = (pageUrl) => ({
   seo: { title: 'ABB Contactor in Mumbai | UdyogConnect', description: 'd', pageUrl },
 });
 
+// P4 (2026-12-19): the page no longer self-canonicalises unconditionally. The
+// backend's `seo.indexEligible` decides. Both branches are covered, and in both
+// the emitted URL must be re-anchored on the approved apex origin — that is the
+// property this file exists to protect.
 test('city page canonical + og:url re-anchor a stale www payload on the apex origin', async () => {
   await withPayloads({
-    '/api/products/abb-contactor/city/mumbai': CITY_PAYLOAD('https://www.udyogconnect.in/products/abb-contactor/in/mumbai'),
+    '/api/products/abb-contactor/city/mumbai': {
+      ...CITY_PAYLOAD('https://www.udyogconnect.in/products/abb-contactor/in/mumbai'),
+      seo: {
+        title: 'ABB Contactor in Mumbai | UdyogConnect',
+        description: 'd',
+        pageUrl: 'https://www.udyogconnect.in/products/abb-contactor/in/mumbai',
+        indexEligible: true,
+      },
+    },
   }, async () => {
     const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
     assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/in/mumbai`);
     assert.equal(meta.openGraph.url, meta.alternates.canonical);
+    assert.equal(meta.robots.index, true);
     assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
   });
 });
 
-test('city page canonical falls back to the apex route path when the payload omits pageUrl', async () => {
+test('a city page the backend does not mark eligible is consolidated onto the product page', async () => {
+  await withPayloads({
+    '/api/products/abb-contactor/city/mumbai': {
+      ...CITY_PAYLOAD('https://udyogconnect.in/products/abb-contactor/in/mumbai'),
+      seo: {
+        title: 't',
+        description: 'd',
+        pageUrl: 'https://udyogconnect.in/products/abb-contactor/in/mumbai',
+        // the backend declares the product page as canonical
+        canonicalUrl: 'https://udyogconnect.in/products/abb-contactor',
+        indexEligible: false,
+      },
+    },
+  }, async () => {
+    const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
+    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
+    assert.equal(meta.openGraph.url, meta.alternates.canonical);
+    assert.equal(meta.robots.index, false);
+    // still crawlable, so its links keep passing equity
+    assert.equal(meta.robots.follow, true);
+  });
+});
+
+test('a city page with no eligibility verdict at all is not indexed (safe default)', async () => {
+  await withPayloads({
+    '/api/products/abb-contactor/city/mumbai': CITY_PAYLOAD('https://udyogconnect.in/products/abb-contactor/in/mumbai'),
+  }, async () => {
+    const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
+    assert.equal(meta.robots.index, false);
+    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
+  });
+});
+
+test('city page with no payload URL still emits an apex canonical and agrees with og:url', async () => {
   await withPayloads({
     '/api/products/abb-contactor/city/mumbai': { product: { name: 'ABB Contactor' }, city: { name: 'Mumbai' }, seo: { title: 't' } },
   }, async () => {
     const meta = await cityPage.generateMetadata({ params: params({ slug: 'abb-contactor', city: 'mumbai' }) });
-    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/in/mumbai`);
+    // No eligibility verdict: consolidated onto the product page, still apex.
+    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
     assert.equal(meta.openGraph.url, meta.alternates.canonical);
+    assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
   });
 });
 
@@ -397,8 +445,33 @@ test('intent+city canonical + og:url re-anchor a stale www payload on the apex o
     }),
   }, async () => {
     const meta = await intentCityPage.generateMetadata({ params: params({ slug: 'abb-contactor', intent: 'price', city: 'mumbai' }) });
+    // No eligibility verdict in the payload: consolidated onto the product
+    // page, re-anchored on the apex origin (the property under test here).
+    assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor`);
+    assert.equal(meta.openGraph.url, meta.alternates.canonical);
+    assert.equal(meta.robots.index, false);
+    assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
+  });
+});
+
+test('an intent page the backend marks eligible self-canonicalises on the apex origin', async () => {
+  await withPayloads({
+    '/api/products/abb-contactor/city/mumbai': {
+      product: { name: 'ABB Contactor', slug: 'abb-contactor' },
+      city: { name: 'Mumbai', slug: 'mumbai' },
+      seo: {
+        title: 't',
+        description: 'd',
+        pageUrl: 'https://www.udyogconnect.in/products/abb-contactor/price/in/mumbai',
+        canonicalUrl: 'https://www.udyogconnect.in/products/abb-contactor',
+        indexEligible: true,
+      },
+    },
+  }, async () => {
+    const meta = await intentCityPage.generateMetadata({ params: params({ slug: 'abb-contactor', intent: 'price', city: 'mumbai' }) });
     assert.equal(meta.alternates.canonical, `${APEX}/products/abb-contactor/price/in/mumbai`);
     assert.equal(meta.openGraph.url, meta.alternates.canonical);
+    assert.equal(meta.robots.index, true);
     assert.ok(!JSON.stringify(meta).includes('www.udyogconnect'));
   });
 });

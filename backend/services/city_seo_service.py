@@ -263,6 +263,44 @@ class CitySEOService:
         # Canonical URL — always the main product page (prevents duplicate indexing)
         canonical_url = f"{self.SITE_URL}/products/{product_slug}"
 
+        # P4 (2026-12-19): decide INDEXABILITY, never visibility.
+        #
+        # A city or intent page is worth indexing only when it carries content a
+        # searcher cannot get from the product page itself. Everything else is
+        # the same template with a different title -- the classic doorway
+        # pattern.
+        #
+        # This flag is advisory metadata only:
+        #   * it never removes a product from /api/products, search or filters;
+        #   * it never hides a listing or a seller;
+        #   * a non-eligible page still returns HTTP 200 and stays fully usable.
+        # The frontend turns `False` into `robots: noindex, follow` and a
+        # canonical pointing at the product page; `True` lets the page
+        # self-canonicalise. Absent means "unknown" and is treated as not
+        # eligible, the safe default.
+        # The predicate below is the SAME one the sitemap uses
+        # (services/city_eligibility_service.fetch_eligible_pairs): a page is
+        # indexable exactly when the sitemap submits it, and vice versa. Two
+        # different rules would either index pages we never submit, or submit
+        # pages that ask not to be indexed -- both are silent SEO defects.
+        #
+        #   city page            -> cityEligible      (>=1 eligible seller)
+        #   .../price/in/...     -> priceEligible     (>=1 priced listing)
+        #   .../suppliers/in/... -> suppliersEligible (>=2 distinct sellers)
+        #   buy / wholesale / cheap
+        #                        -> never emitted by the sitemap, so never
+        #                           indexed: the same body with a different
+        #                           title word is a doorway variant.
+        if normalized_intent == "price":
+            index_eligible = bool(seller_count > 0 and min_price is not None)
+        elif normalized_intent == "suppliers":
+            index_eligible = bool(seller_count >= 2)
+        elif normalized_intent:
+            index_eligible = False
+        else:
+            # City page: real local supply is the whole point of the page.
+            index_eligible = bool(seller_count > 0)
+
         # Specific URL for this page (city page or intent+city page)
         if normalized_intent:
             page_url = f"{self.SITE_URL}/products/{product_slug}/{normalized_intent}/in/{city_slug}"
@@ -347,6 +385,10 @@ class CitySEOService:
                 "canonicalUrl": canonical_url,
                 "cityPageUrl": city_page_url,
                 "pageUrl": page_url,
+                # True only when this page adds information of its own; the
+                # frontend maps it to robots/canonical. Advisory, never
+                # controlling marketplace visibility.
+                "indexEligible": index_eligible,
                 "intent": normalized_intent,
                 "templateType": template_type,
                 "jsonLd": city_json_ld["product"],

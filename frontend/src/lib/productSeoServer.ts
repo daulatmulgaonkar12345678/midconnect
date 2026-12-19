@@ -37,6 +37,19 @@ export type ProductSeoPayload = {
   jsonLd?: Record<string, unknown>;
   breadcrumbJsonLd?: Record<string, unknown>;
   faqJsonLd?: Record<string, unknown>;
+  // P3 (2026-12-19): both fields were already present in the backend payload
+  // (see the `/api/products/{slug}/seo` response) but were missing from this
+  // type, so the server shell could not render the descriptive body or the
+  // internal links. Typing them makes the SSR section possible.
+  seoContent?: string | null;
+  internalLinks?: {
+    category?: { name: string; url: string } | null;
+    similarProducts?: { name: string; url: string }[];
+    cityPages?: { name: string; url: string }[];
+    intentCityPages?: { name: string; url: string; intent?: string }[];
+  } | null;
+  slug?: string;
+  availableCities?: string[];
 };
 
 export type ProductSeoResult = {

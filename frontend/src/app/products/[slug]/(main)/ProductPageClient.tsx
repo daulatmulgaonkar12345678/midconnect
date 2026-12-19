@@ -21,7 +21,7 @@ import {
   ProductFacetsResponse,
   FilterRequest
 } from '@/lib/api';
-import { CitySellerGroup, SEOContentSection, InternalLinksSection } from '@/components/ProductSEO';
+import { CitySellerGroup } from '@/components/ProductSEO';
 import MaterialCalculatorCard, { CalculationResult } from '@/components/calculator/MaterialCalculatorCard';
 import SellerPriceComparison, { RawMaterialSeller } from '@/components/calculator/SellerPriceComparison';
 import ModernDynamicCalculator from '@/components/calculator/ModernDynamicCalculator';
@@ -1627,26 +1627,11 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
         </div>
       )}
       
-      {/* Internal Links for SEO (Category, Similar Products, City Pages, Related Searches) */}
-      {seoData?.internalLinks && product && (
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <InternalLinksSection 
-            internalLinks={seoData.internalLinks} 
-            productName={product.product?.name || 'Product'}
-            productSlug={product.product?.slug || productId || undefined}
-          />
-        </div>
-      )}
-      
-      {/* SEO Content (Collapsible) - 300-500 words structured content */}
-      {seoData?.seoContent && product && (
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <SEOContentSection 
-            seoContent={seoData.seoContent} 
-            productName={product.product?.name || 'Product'} 
-          />
-        </div>
-      )}
+      {/* P3 (2026-12-19): the descriptive body and the internal links are
+          rendered by the SERVER shell above, from the same /seo payload. They
+          must not be rendered here as well: doing so duplicated the entire
+          section after hydration. The island keeps only its interactive
+          surface (sellers, filters, calculators, enquiry). */}
     </div>
   );
 }

@@ -5032,7 +5032,14 @@ async def get_categories():
     ]
     
     categories = await db.sellerListings.aggregate(pipeline).to_list(100)
-    return categories
+
+    # P1 (2026-12-19): derive a canonical slug where the category document has
+    # none. Additive only — a persisted slug always wins, nothing is written
+    # back to the database, and no product/listing/seller field is touched.
+    # Without this, categories with no stored slug resolve to an ObjectId URL
+    # and are excluded from the sitemap, which left zero indexable categories.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(categories)
 
 @api_router.get("/categories/all")
 async def get_all_categories():
@@ -5115,8 +5122,12 @@ async def get_public_categories():
     logger.info(f"[SSOT Categories] Found {len(categories_raw)} categories from active listings")
     for cat in categories_raw[:5]:
         logger.info(f"  - {cat.get('name')}: {cat.get('productCount')} products, {cat.get('listingCount')} listings")
-    
-    return categories_raw
+
+    # P1 (2026-12-19): same additive slug derivation as /categories, so the
+    # category pages and the sitemap agree on one canonical address per
+    # category. Persisted slugs win; nothing is written back.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(categories_raw)
 
 
 
@@ -5904,6 +5915,14 @@ async def get_product_seo_data(product_identifier: str):
             if category_doc:
                 category_name = category_doc.get("name")
                 category_slug = category_doc.get("slug")
+                # P1 (2026-12-19): a deployment can store categories without a
+                # persisted slug. Fall back to the same deterministic slug the
+                # category route and the sitemap use, so this page never links
+                # to /categories/<ObjectId> (a 308 stub, not a page). Read-only:
+                # no document is written.
+                if not category_slug:
+                    from services.category_slug_service import slugify_category_name
+                    category_slug = slugify_category_name(category_name or "")
         except:
             pass
     
@@ -14270,10 +14289,12 @@ async def get_sitemap_city_pages(
     Returns (productSlug, citySlug) pairs for the sitemap.
 
     Modes:
-      - `all` (default) — every active product × TOP_CITIES (capped). Used
-        for scale SEO: new products get indexable city URLs day 1.
-      - `seller-backed` — only pairs with active sellers in that city (legacy;
-        tighter but much fewer URLs).
+      - `all` (default) — every eligible product-city pair: a product paired
+        with a city only where supply genuinely exists there (seller-backed,
+        with approved exclusions applied). New products do NOT get city URLs
+        until they have eligible supply.
+      - `seller-backed` — the legacy, tighter variant of the same idea, kept
+        for callers that ask for it explicitly.
     """
     from services.seo_service import TOP_CITIES
 
