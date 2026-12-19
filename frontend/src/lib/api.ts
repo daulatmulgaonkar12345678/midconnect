@@ -506,6 +506,7 @@ export const getPublicCategories = (): Promise<{
   slug?: string;  // SEO v2.1: Added for slug-based routing
   image?: string;
   icon?: string;
+  description?: string | null;  // category's own stored description
   productCount: number;
   listingCount: number;
 }[]> => fetchAPI('/categories/public');

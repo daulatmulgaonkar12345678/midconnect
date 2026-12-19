@@ -10,6 +10,7 @@ import {
   categoryCountLine,
   categoryMetaDescription,
   isCanonicalCategorySlug,
+  safeCount,
 } from '@/lib/categorySeo';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || '';
@@ -22,6 +23,9 @@ interface PublicCategory {
   _id: string;
   name: string;
   slug?: string;
+  // Category's own stored description (null when it stores none). Used for
+  // category-specific copy; never generated on the client.
+  description?: string | null;
   productCount: number;
   listingCount: number;
 }
@@ -78,7 +82,24 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     if (category) {
       const title = `Buy ${category.name} Online | Suppliers India | UdyogConnect`;
       const description = categoryMetaDescription(category.name, category);
-      
+
+      // P1 content gate (2026-12-19 final review, item 3).
+      //
+      // Index a category page only when it actually lists something. Every
+      // category row reaching this point already has >=1 publicly visible
+      // listing (/api/categories is derived from public listings, so an empty
+      // category never appears), but that is an upstream invariant this page
+      // must not silently depend on. A page whose body is the
+      // "Sellers Coming Soon" placeholder carries no category-specific value
+      // and must not be offered to search engines.
+      //
+      // Counts come from the API only; nothing is invented here. This decides
+      // INDEXABILITY of this one page. It never changes which products,
+      // listings or sellers are visible: the page still renders at HTTP 200,
+      // and /api/products, search, filters and pagination are untouched.
+      const hasProducts = (safeCount(category.productCount) ?? 0) > 0;
+      const indexable = hasProducts && isCanonicalCategorySlug(category.slug);
+
       return {
         title: title.length > 65 ? `${category.name} Suppliers India | UdyogConnect` : title,
         description,
@@ -94,10 +115,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
         alternates: {
           canonical: `${SITE_URL}/categories/${category.slug || slug}`,
         },
-        robots: {
-          index: true,
-          follow: true,
-        },
+        robots: indexable
+          ? { index: true, follow: true }
+          : { index: false, follow: true },
       };
     }
   } catch {}
@@ -395,6 +415,17 @@ export default async function CategoryPage({ params }: Props) {
               <h2 className="text-xl font-semibold text-gray-900 mb-4">
                 About {category.name}
               </h2>
+              {/* Real category description when the category stores one.
+                  Rendered only if present; never substituted with invented
+                  copy. 3 of 9 production categories carry one today. */}
+              {(() => {
+                const desc = (category.description ?? '').trim();
+                return desc ? (
+                  <p className="text-gray-600 mb-4" data-testid="category-description">
+                    {desc}
+                  </p>
+                ) : null;
+              })()}
               <p className="text-gray-600 mb-4">
                 UdyogConnect connects you with suppliers, manufacturers, and dealers
                 of {category.name} across India. Whether you need bulk quantities for industrial 

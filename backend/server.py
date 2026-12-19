@@ -5111,6 +5111,11 @@ async def get_public_categories():
             "slug": "$category.slug",
             "image": "$category.image",
             "icon": "$category.icon",
+            # P1 (2026-12-19 final review, item 3): pass the category's own
+            # stored description through so the category page can render real
+            # category-specific copy instead of template boilerplate only.
+            # Null when the category stores none; never invented here.
+            "description": "$category.description",
             "productCount": 1,
             "listingCount": 1
         }},

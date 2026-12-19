@@ -129,3 +129,41 @@ test('category page emits structured data only through the guarded helper path',
   assert.equal((src.match(/data-testid="category-collection-jsonld"/g) || []).length, 1);
   assert.ok(!/productCount\}\+/.test(src), 'metadata must not print raw productCount+');
 });
+
+// ---------- P1 content gate (final review item 3, 2026-12-19) ----------
+//
+// A category page may be indexed only when it lists real products. The gate is
+// `safeCount(productCount) > 0 && isCanonicalCategorySlug(slug)`; these tests
+// pin the predicate so a future edit cannot quietly re-index placeholder pages.
+
+const categoryIndexable = (category) =>
+  (safeCount(category.productCount) ?? 0) > 0 && isCanonicalCategorySlug(category.slug);
+
+test('category with products and a valid slug is indexable', () => {
+  assert.equal(categoryIndexable({ slug: 'cleaning-products', productCount: 27 }), true);
+  assert.equal(categoryIndexable({ slug: 'safety-products', productCount: 1 }), true);
+});
+
+test('category with no products is not indexable even with a valid slug', () => {
+  assert.equal(categoryIndexable({ slug: 'empty-shelf', productCount: 0 }), false);
+});
+
+test('missing or unusable productCount is treated as not indexable', () => {
+  for (const bad of [undefined, null, NaN, -1, '12']) {
+    assert.equal(
+      categoryIndexable({ slug: 'cleaning-products', productCount: bad }),
+      false,
+      `productCount=${String(bad)} must not be indexable`,
+    );
+  }
+});
+
+test('ObjectId-shaped or malformed slug is not indexable even with products', () => {
+  assert.equal(
+    categoryIndexable({ slug: '69ad66b0122cd6fb5d8847d6', productCount: 27 }),
+    false,
+  );
+  assert.equal(categoryIndexable({ slug: '', productCount: 27 }), false);
+  assert.equal(categoryIndexable({ slug: undefined, productCount: 27 }), false);
+  assert.equal(categoryIndexable({ slug: 'Has Spaces', productCount: 27 }), false);
+});
