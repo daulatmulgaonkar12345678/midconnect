@@ -4987,7 +4987,11 @@ async def get_categories():
     shared publication policy (publicly_listed_product_ids), so it agrees with
     /api/products and product detail. Raw active listings are not counted.
     """
-    from services.publication_eligibility import publicly_listed_product_ids, with_product_visibility
+    from services.publication_eligibility import (
+        publicly_listed_product_ids,
+        publishable_seller_match,
+        with_product_visibility,
+    )
     listed_ids = await publicly_listed_product_ids(db)
     if not listed_ids:
         return []
@@ -5005,14 +5009,11 @@ async def get_categories():
             "productId": {"$in": visible_ids}
         }},
         # Group by categoryId from listing.
-        # productCount (2026-12-19 correction): distinct publicly visible
-        # products in the category, computed exactly as /categories/public does
-        # (one $addToSet of productId, then $size). The sitemap and the category
-        # page both need it to apply the SAME indexability rule.
+        # listingCount is UNCHANGED from d878cd0: it counts listings whose
+        # product is publicly visible under the shared publication policy.
         {"$group": {
             "_id": "$categoryId",
-            "listingCount": {"$sum": 1},
-            "productIds": {"$addToSet": "$productId"}
+            "listingCount": {"$sum": 1}
         }},
         # Lookup category details
         {"$lookup": {
@@ -5031,13 +5032,70 @@ async def get_categories():
             "description": "$category.description",
             "icon": "$category.icon",
             "image": "$category.image",
-            "listingCount": 1,
-            "productCount": {"$size": "$productIds"}
+            "listingCount": 1
         }},
         {"$sort": {"name": 1}}
     ]
     
     categories = await db.sellerListings.aggregate(pipeline).to_list(100)
+
+    # ---------------------------------------------------------------------
+    # productCount (2026-12-19 correction, second revision).
+    #
+    # productCount must be the number of DISTINCT products this category
+    # actually shows, i.e. the same set /api/products?categoryId= returns.
+    # It is therefore computed in its own aggregation rather than picked up
+    # from the pipeline above, and it applies the SAME two halves of the
+    # public visibility policy:
+    #
+    #   * the product half: productId must be in `visible_ids`, the shared
+    #     publicly-visible product set (product exists and is not
+    #     soft-deleted), exactly as before;
+    #   * the SELLER half: THIS listing's own seller must satisfy the public
+    #     publication policy, enforced with the canonical
+    #     `publishable_seller_match` predicate. Nothing is duplicated,
+    #     simplified or reordered here.
+    #
+    # Why the seller half is required: `visible_ids` is a GLOBAL set - a
+    # product qualifies if ANY of its listings is public. Without the
+    # per-listing seller test, a product that is public through another
+    # category would be counted here even though this category's own listing
+    # comes from an ineligible seller, and /api/products?categoryId=<here>
+    # returns nothing. That discrepancy could mark an empty category page
+    # indexable.
+    #
+    # listingCount deliberately keeps the original, wider semantics above and
+    # is not derived from this aggregation.
+    # ---------------------------------------------------------------------
+    counts_pipeline = [
+        {"$match": {
+            "status": "active",
+            "isActive": True,
+            "categoryId": {"$ne": None},
+            "productId": {"$in": visible_ids}
+        }},
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller"
+        }},
+        {"$unwind": "$seller"},
+        # Shared publication predicate, unchanged and un-reordered.
+        {"$match": publishable_seller_match("seller")},
+        {"$group": {
+            "_id": "$categoryId",
+            # $addToSet collapses duplicate listings of the same product, so
+            # this is a DISTINCT product count within the category.
+            "productIds": {"$addToSet": "$productId"}
+        }},
+    ]
+    product_counts = {
+        row["_id"]: len(row.get("productIds") or [])
+        for row in await db.sellerListings.aggregate(counts_pipeline).to_list(None)
+    }
+    for category in categories:
+        category["productCount"] = product_counts.get(ObjectId(category["_id"]), 0)
 
     # P1 (2026-12-19): derive a canonical slug where the category document has
     # none. Additive only — a persisted slug always wins, nothing is written
@@ -5138,7 +5196,41 @@ async def get_public_categories():
     ]
     
     categories_raw = await db.sellerListings.aggregate(pipeline).to_list(100)
-    
+
+    # productCount (2026-12-19 correction): the SAME listing-level eligibility
+    # rule /api/categories now applies, so this endpoint - which is what the
+    # category PAGE reads - and the sitemap builder (which reads /api/categories)
+    # reach an identical indexability decision for every category.
+    #
+    # listingCount above keeps its original, wider semantics: a listing of a
+    # publicly visible product. Only productCount is narrowed to products this
+    # category actually shows, i.e. /api/products?categoryId=.
+    from services.publication_eligibility import publishable_seller_match
+    counts_pipeline = [
+        {"$match": {
+            "status": "active",
+            "isActive": True,
+            "categoryId": {"$ne": None},
+            "productId": {"$in": visible_ids}
+        }},
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller"
+        }},
+        {"$unwind": "$seller"},
+        # Shared publication predicate, unchanged and un-reordered.
+        {"$match": publishable_seller_match("seller")},
+        {"$group": {"_id": "$categoryId", "productIds": {"$addToSet": "$productId"}}},
+    ]
+    product_counts = {
+        row["_id"]: len(row.get("productIds") or [])
+        for row in await db.sellerListings.aggregate(counts_pipeline).to_list(None)
+    }
+    for category in categories_raw:
+        category["productCount"] = product_counts.get(ObjectId(category["_id"]), 0)
+
     logger.info(f"[SSOT Categories] Found {len(categories_raw)} categories from active listings")
     for cat in categories_raw[:5]:
         logger.info(f"  - {cat.get('name')}: {cat.get('productCount')} products, {cat.get('listingCount')} listings")
