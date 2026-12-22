@@ -4964,7 +4964,11 @@ async def get_categories():
     shared publication policy (publicly_listed_product_ids), so it agrees with
     /api/products and product detail. Raw active listings are not counted.
     """
-    from services.publication_eligibility import publicly_listed_product_ids, with_product_visibility
+    from services.publication_eligibility import (
+        publicly_listed_product_ids,
+        publishable_seller_match,
+        with_product_visibility,
+    )
     listed_ids = await publicly_listed_product_ids(db)
     if not listed_ids:
         return []
@@ -4981,7 +4985,9 @@ async def get_categories():
             "categoryId": {"$ne": None},
             "productId": {"$in": visible_ids}
         }},
-        # Group by categoryId from listing
+        # Group by categoryId from listing.
+        # listingCount is UNCHANGED from d878cd0: it counts listings whose
+        # product is publicly visible under the shared publication policy.
         {"$group": {
             "_id": "$categoryId",
             "listingCount": {"$sum": 1}
@@ -5009,7 +5015,72 @@ async def get_categories():
     ]
     
     categories = await db.sellerListings.aggregate(pipeline).to_list(100)
-    return categories
+
+    # ---------------------------------------------------------------------
+    # productCount (2026-12-19 correction, second revision).
+    #
+    # productCount must be the number of DISTINCT products this category
+    # actually shows, i.e. the same set /api/products?categoryId= returns.
+    # It is therefore computed in its own aggregation rather than picked up
+    # from the pipeline above, and it applies the SAME two halves of the
+    # public visibility policy:
+    #
+    #   * the product half: productId must be in `visible_ids`, the shared
+    #     publicly-visible product set (product exists and is not
+    #     soft-deleted), exactly as before;
+    #   * the SELLER half: THIS listing's own seller must satisfy the public
+    #     publication policy, enforced with the canonical
+    #     `publishable_seller_match` predicate. Nothing is duplicated,
+    #     simplified or reordered here.
+    #
+    # Why the seller half is required: `visible_ids` is a GLOBAL set - a
+    # product qualifies if ANY of its listings is public. Without the
+    # per-listing seller test, a product that is public through another
+    # category would be counted here even though this category's own listing
+    # comes from an ineligible seller, and /api/products?categoryId=<here>
+    # returns nothing. That discrepancy could mark an empty category page
+    # indexable.
+    #
+    # listingCount deliberately keeps the original, wider semantics above and
+    # is not derived from this aggregation.
+    # ---------------------------------------------------------------------
+    counts_pipeline = [
+        {"$match": {
+            "status": "active",
+            "isActive": True,
+            "categoryId": {"$ne": None},
+            "productId": {"$in": visible_ids}
+        }},
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller"
+        }},
+        {"$unwind": "$seller"},
+        # Shared publication predicate, unchanged and un-reordered.
+        {"$match": publishable_seller_match("seller")},
+        {"$group": {
+            "_id": "$categoryId",
+            # $addToSet collapses duplicate listings of the same product, so
+            # this is a DISTINCT product count within the category.
+            "productIds": {"$addToSet": "$productId"}
+        }},
+    ]
+    product_counts = {
+        row["_id"]: len(row.get("productIds") or [])
+        for row in await db.sellerListings.aggregate(counts_pipeline).to_list(None)
+    }
+    for category in categories:
+        category["productCount"] = product_counts.get(ObjectId(category["_id"]), 0)
+
+    # P1 (2026-12-19): derive a canonical slug where the category document has
+    # none. Additive only — a persisted slug always wins, nothing is written
+    # back to the database, and no product/listing/seller field is touched.
+    # Without this, categories with no stored slug resolve to an ObjectId URL
+    # and are excluded from the sitemap, which left zero indexable categories.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(categories)
 
 @api_router.get("/categories/all")
 async def get_all_categories():
@@ -5026,7 +5097,16 @@ async def get_all_categories():
         serialized = serialize_mongo_doc(cat)
         serialized['isActive'] = True  # Only active categories reach here
         result.append(serialized)
-    return result
+
+    # P1 (2026-12-19 correction): same read-time slug derivation as
+    # /categories and /categories/public, so a category that currently has NO
+    # publicly visible products still has a canonical URL. Without this the
+    # category page cannot resolve such a category and would 404 instead of
+    # serving 200 with `noindex, follow`. Additive only: no database write, a
+    # persisted slug wins, and no category is added to or removed from this
+    # response.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(result)
 
 
 @api_router.get("/categories/public")
@@ -5081,6 +5161,11 @@ async def get_public_categories():
             "slug": "$category.slug",
             "image": "$category.image",
             "icon": "$category.icon",
+            # P1 (2026-12-19 final review, item 3): pass the category's own
+            # stored description through so the category page can render real
+            # category-specific copy instead of template boilerplate only.
+            # Null when the category stores none; never invented here.
+            "description": "$category.description",
             "productCount": 1,
             "listingCount": 1
         }},
@@ -5088,12 +5173,50 @@ async def get_public_categories():
     ]
     
     categories_raw = await db.sellerListings.aggregate(pipeline).to_list(100)
-    
+
+    # productCount (2026-12-19 correction): the SAME listing-level eligibility
+    # rule /api/categories now applies, so this endpoint - which is what the
+    # category PAGE reads - and the sitemap builder (which reads /api/categories)
+    # reach an identical indexability decision for every category.
+    #
+    # listingCount above keeps its original, wider semantics: a listing of a
+    # publicly visible product. Only productCount is narrowed to products this
+    # category actually shows, i.e. /api/products?categoryId=.
+    from services.publication_eligibility import publishable_seller_match
+    counts_pipeline = [
+        {"$match": {
+            "status": "active",
+            "isActive": True,
+            "categoryId": {"$ne": None},
+            "productId": {"$in": visible_ids}
+        }},
+        {"$lookup": {
+            "from": "users",
+            "localField": "sellerId",
+            "foreignField": "_id",
+            "as": "seller"
+        }},
+        {"$unwind": "$seller"},
+        # Shared publication predicate, unchanged and un-reordered.
+        {"$match": publishable_seller_match("seller")},
+        {"$group": {"_id": "$categoryId", "productIds": {"$addToSet": "$productId"}}},
+    ]
+    product_counts = {
+        row["_id"]: len(row.get("productIds") or [])
+        for row in await db.sellerListings.aggregate(counts_pipeline).to_list(None)
+    }
+    for category in categories_raw:
+        category["productCount"] = product_counts.get(ObjectId(category["_id"]), 0)
+
     logger.info(f"[SSOT Categories] Found {len(categories_raw)} categories from active listings")
     for cat in categories_raw[:5]:
         logger.info(f"  - {cat.get('name')}: {cat.get('productCount')} products, {cat.get('listingCount')} listings")
-    
-    return categories_raw
+
+    # P1 (2026-12-19): same additive slug derivation as /categories, so the
+    # category pages and the sitemap agree on one canonical address per
+    # category. Persisted slugs win; nothing is written back.
+    from services.category_slug_service import assign_category_slugs
+    return assign_category_slugs(categories_raw)
 
 
 
@@ -5881,6 +6004,14 @@ async def get_product_seo_data(product_identifier: str):
             if category_doc:
                 category_name = category_doc.get("name")
                 category_slug = category_doc.get("slug")
+                # P1 (2026-12-19): a deployment can store categories without a
+                # persisted slug. Fall back to the same deterministic slug the
+                # category route and the sitemap use, so this page never links
+                # to /categories/<ObjectId> (a 308 stub, not a page). Read-only:
+                # no document is written.
+                if not category_slug:
+                    from services.category_slug_service import slugify_category_name
+                    category_slug = slugify_category_name(category_name or "")
         except:
             pass
     
@@ -14247,10 +14378,12 @@ async def get_sitemap_city_pages(
     Returns (productSlug, citySlug) pairs for the sitemap.
 
     Modes:
-      - `all` (default) — every active product × TOP_CITIES (capped). Used
-        for scale SEO: new products get indexable city URLs day 1.
-      - `seller-backed` — only pairs with active sellers in that city (legacy;
-        tighter but much fewer URLs).
+      - `all` (default) — every eligible product-city pair: a product paired
+        with a city only where supply genuinely exists there (seller-backed,
+        with approved exclusions applied). New products do NOT get city URLs
+        until they have eligible supply.
+      - `seller-backed` — the legacy, tighter variant of the same idea, kept
+        for callers that ask for it explicitly.
     """
     from services.seo_service import TOP_CITIES
 

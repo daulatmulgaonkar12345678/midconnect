@@ -19,6 +19,10 @@ export interface Category {
   productCount?: number;
   listingCount?: number;
   categoryType?: 'standard' | 'raw_material';
+  // Canonical URL segment. `/api/categories/all` already returns it (often
+  // null until the slug backfill runs); the category page needs it to resolve a
+  // category that has no publicly visible products yet.
+  slug?: string | null;
 }
 
 export interface TechnicalSpec {

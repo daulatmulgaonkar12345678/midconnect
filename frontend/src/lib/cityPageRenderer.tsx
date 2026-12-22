@@ -55,6 +55,14 @@ interface CityPagePayload {
     jsonLd?: Record<string, unknown>;
     breadcrumbJsonLd?: Record<string, unknown>;
     faqJsonLd?: Record<string, unknown>;
+    // P4 (2026-12-19): page identity + the backend's indexability verdict.
+    title?: string;
+    description?: string;
+    canonicalUrl?: string;
+    pageUrl?: string;
+    cityPageUrl?: string;
+    indexEligible?: boolean;
+    intent?: string | null;
   };
   internalLinks?: {
     mainProductPage?: string;

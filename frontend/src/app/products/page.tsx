@@ -1,11 +1,19 @@
 import { Metadata } from 'next';
 import { getPublicCategories, getProducts } from '@/lib/api';
+import { SITE_URL } from '@/lib/siteUrl';
 import Link from 'next/link';
 import { Package, Users, ArrowRight } from 'lucide-react';
 
+// P5 (2026-12-19): the listing had no canonical at all, so every query-string
+// variant (?category=…, ?city=…, ?page=…) was a separate indexed URL with the
+// same content. It now self-canonicalises. Filtered variants deliberately
+// canonicalise to the same clean listing URL: the filtered view is the same
+// product set and there is no per-filter unique copy to index.
 export const metadata: Metadata = {
   title: 'All Products - UdyogConnect',
   description: 'Browse industrial products from sellers. Steel, electrical equipment, chemicals, building materials and more.',
+  alternates: { canonical: `${SITE_URL}/products` },
+  robots: { index: true, follow: true },
 };
 
 export const revalidate = 60; // 1 minute

@@ -17,6 +17,7 @@
 import { notFound } from 'next/navigation';
 
 import ProductSeoHero from '@/components/product/ProductSeoHero';
+import ProductSeoContent from '@/components/product/ProductSeoContent';
 import { fetchProductSeoPayload } from '@/lib/productSeoServer';
 import ProductPageClient from './ProductPageClient';
 
@@ -34,6 +35,18 @@ export default async function ProductPage({
   return (
     <>
       {payload && <ProductSeoHero payload={payload} />}
+      {/* P3 (2026-12-19): the descriptive body and internal links are rendered
+          in the SERVER HTML. Previously they existed only inside the client
+          island after a useEffect fetch, so the crawled page carried ~111
+          words and no in-body links. Same payload, same data, no new fetch. */}
+      {payload && (
+        <ProductSeoContent
+          productName={payload.productName || ''}
+          productSlug={payload.slug || slug}
+          seoContent={payload.seoContent}
+          internalLinks={payload.internalLinks}
+        />
+      )}
       <ProductPageClient />
     </>
   );

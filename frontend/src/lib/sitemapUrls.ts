@@ -11,6 +11,8 @@
 //   and not arbitrarily lowered; the cap is a protocol constraint, not a
 //   tuning knob.
 
+import { isCategoryIndexable } from './categorySeo';
+
 // Sitemap protocol: a single sitemap file may hold at most 50,000 URLs.
 export const SITEMAP_PROTOCOL_MAX_URLS = 50000;
 
@@ -58,12 +60,18 @@ export interface CategorySlugSource {
   slug?: unknown;
   updatedAt?: unknown;
   isActive?: unknown;
+  // Real product count for the category, from the same API response the
+  // category page reads. Required by the shared indexability rule.
+  productCount?: number | null;
 }
 
 export type CategoryIssueKind =
   | 'missing_slug'
   | 'invalid_slug'
   | 'duplicate_slug'
+  // Valid slug but the category page is noindex (no real products), so it is
+  // deliberately not submitted. Reported, never silent.
+  | 'not_indexable'
   | 'possible_truncation';
 
 export interface CategoryIssue {
@@ -117,6 +125,27 @@ export function buildCategorySitemapRecords(
       OBJECT_ID_LIKE_RE.test(slug)
     ) {
       issues.push({ kind: 'invalid_slug', id, name, slug, detail: 'slug is not a valid canonical slug' });
+      continue;
+    }
+    // INDEXABILITY PARITY (2026-12-19 correction).
+    //
+    // The sitemap must submit a category URL exactly when the category page
+    // says `index`. Both sides call isCategoryIndexable() so the two can never
+    // drift. Before this, the sitemap submitted every category with a valid
+    // slug while the page told product-less categories `noindex` — a
+    // contradiction search engines report as "Submitted URL marked noindex".
+    //
+    // Excluded categories stay fully available: still in /api/categories, in
+    // /categories/public, in navigation, and the page still returns HTTP 200
+    // with `noindex, follow`.
+    if (!isCategoryIndexable(category as { slug?: unknown; productCount?: number | null })) {
+      issues.push({
+        kind: 'not_indexable',
+        id,
+        name,
+        slug,
+        detail: 'category page is noindex (no real products), so the URL is not submitted',
+      });
       continue;
     }
     eligible.push({ slug, updatedAt, id, name });

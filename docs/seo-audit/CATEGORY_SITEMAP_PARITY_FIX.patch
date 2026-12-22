@@ -1,0 +1,603 @@
+diff --git a/backend/server.py b/backend/server.py
+index f2702a9..8797333 100644
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -5004,10 +5004,15 @@ async def get_categories():
+             "categoryId": {"$ne": None},
+             "productId": {"$in": visible_ids}
+         }},
+-        # Group by categoryId from listing
++        # Group by categoryId from listing.
++        # productCount (2026-12-19 correction): distinct publicly visible
++        # products in the category, computed exactly as /categories/public does
++        # (one $addToSet of productId, then $size). The sitemap and the category
++        # page both need it to apply the SAME indexability rule.
+         {"$group": {
+             "_id": "$categoryId",
+-            "listingCount": {"$sum": 1}
++            "listingCount": {"$sum": 1},
++            "productIds": {"$addToSet": "$productId"}
+         }},
+         # Lookup category details
+         {"$lookup": {
+@@ -5026,7 +5031,8 @@ async def get_categories():
+             "description": "$category.description",
+             "icon": "$category.icon",
+             "image": "$category.image",
+-            "listingCount": 1
++            "listingCount": 1,
++            "productCount": {"$size": "$productIds"}
+         }},
+         {"$sort": {"name": 1}}
+     ]
+@@ -5056,7 +5062,16 @@ async def get_all_categories():
+         serialized = serialize_mongo_doc(cat)
+         serialized['isActive'] = True  # Only active categories reach here
+         result.append(serialized)
+-    return result
++
++    # P1 (2026-12-19 correction): same read-time slug derivation as
++    # /categories and /categories/public, so a category that currently has NO
++    # publicly visible products still has a canonical URL. Without this the
++    # category page cannot resolve such a category and would 404 instead of
++    # serving 200 with `noindex, follow`. Additive only: no database write, a
++    # persisted slug wins, and no category is added to or removed from this
++    # response.
++    from services.category_slug_service import assign_category_slugs
++    return assign_category_slugs(result)
+ 
+ 
+ @api_router.get("/categories/public")
+diff --git a/frontend/package.json b/frontend/package.json
+index e5a30a1..4766513 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -9,7 +9,7 @@
+     "lint": "eslint",
+     "typecheck": "tsc --noEmit",
+     "test:components": "vitest run",
+-    "test:seo": "tsc -p tests/seo/tsconfig.seo.json && node --test tests/seo/canonical-domain.test.mjs tests/seo/image-config.test.mjs tests/seo/ssr-product-hero.test.mjs tests/seo/slug-resolution.test.mjs tests/seo/sitemap-truncation.test.mjs tests/seo/sitemap-lastmod.test.mjs tests/seo/cache-tags.test.mjs tests/seo/category-completeness.test.mjs tests/seo/category-seo.test.mjs"
++    "test:seo": "tsc -p tests/seo/tsconfig.seo.json && node --test tests/seo/canonical-domain.test.mjs tests/seo/image-config.test.mjs tests/seo/ssr-product-hero.test.mjs tests/seo/slug-resolution.test.mjs tests/seo/sitemap-truncation.test.mjs tests/seo/sitemap-lastmod.test.mjs tests/seo/cache-tags.test.mjs tests/seo/category-completeness.test.mjs tests/seo/category-seo.test.mjs tests/seo/sitemap-category-indexability-parity.test.mjs"
+   },
+   "dependencies": {
+     "@headlessui/react": "^2.2.9",
+diff --git a/frontend/src/app/categories/[slug]/page.tsx b/frontend/src/app/categories/[slug]/page.tsx
+index 00dabb3..76680f8 100644
+--- a/frontend/src/app/categories/[slug]/page.tsx
++++ b/frontend/src/app/categories/[slug]/page.tsx
+@@ -1,6 +1,6 @@
+ import { Metadata } from 'next';
+ import { notFound, permanentRedirect } from 'next/navigation';
+-import { getPublicCategories, getProducts } from '@/lib/api';
++import { getCategories, getPublicCategories, getProducts } from '@/lib/api';
+ import Link from 'next/link';
+ import { Package, Users, ArrowRight, ArrowLeft, Shield, Star } from 'lucide-react';
+ import { SITE_URL } from '@/lib/siteUrl';
+@@ -10,7 +10,7 @@ import {
+   categoryCountLine,
+   categoryMetaDescription,
+   isCanonicalCategorySlug,
+-  safeCount,
++  isCategoryIndexable,
+ } from '@/lib/categorySeo';
+ 
+ const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || '';
+@@ -75,30 +75,54 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
+   try {
+     const categories = await getPublicCategories();
+     // Batch 6 final remediation (correction 6): match slugs case-insensitively.
+-    const category = categories.find(
++    let category = categories.find(
+       (c) => (c.slug || '').toLowerCase() === slug.toLowerCase() || c._id === slug
+     );
+-    
++
++    // An EXCLUDED category (no public products) is not in the listing-derived
++    // public list, but its page still renders at 200. Resolve it from the full
++    // category list so metadata says `noindex, follow` instead of falling
++    // through to Next's index-friendly default. Must match the render path
++    // exactly, or the page and its robots tag would disagree.
++    if (!category) {
++      try {
++        const allCategories = await getCategories();
++        const known = allCategories.find(
++          (c) => (c.slug || '').toLowerCase() === slug.toLowerCase(),
++        );
++        if (known) {
++          category = {
++            _id: String(known._id),
++            name: known.name,
++            slug: known.slug ?? slug,
++            description: (known as { description?: string | null }).description ?? null,
++            productCount: 0,
++            listingCount: 0,
++          };
++        }
++      } catch {
++        // Fall through: no category -> generic metadata below.
++      }
++    }
++
+     if (category) {
+       const title = `Buy ${category.name} Online | Suppliers India | UdyogConnect`;
+       const description = categoryMetaDescription(category.name, category);
+ 
+-      // P1 content gate (2026-12-19 final review, item 3).
++      // INDEXABILITY: the shared rule, not a local one.
+       //
+-      // Index a category page only when it actually lists something. Every
+-      // category row reaching this point already has >=1 publicly visible
+-      // listing (/api/categories is derived from public listings, so an empty
+-      // category never appears), but that is an upstream invariant this page
+-      // must not silently depend on. A page whose body is the
+-      // "Sellers Coming Soon" placeholder carries no category-specific value
+-      // and must not be offered to search engines.
++      // isCategoryIndexable() is the single definition also used by the
++      // sitemap builder (lib/sitemapUrls.ts via app/sitemap.ts), so a category
++      // URL is submitted to search engines exactly when this page says
++      // `index`. A page excluded here still renders at HTTP 200 with
++      // `noindex, follow`, and the category stays in /api/categories and in
++      // navigation.
+       //
+       // Counts come from the API only; nothing is invented here. This decides
+       // INDEXABILITY of this one page. It never changes which products,
+-      // listings or sellers are visible: the page still renders at HTTP 200,
+-      // and /api/products, search, filters and pagination are untouched.
+-      const hasProducts = (safeCount(category.productCount) ?? 0) > 0;
+-      const indexable = hasProducts && isCanonicalCategorySlug(category.slug);
++      // listings or sellers are visible: /api/products, search, filters and
++      // pagination are untouched.
++      const indexable = isCategoryIndexable(category);
+ 
+       return {
+         title: title.length > 65 ? `${category.name} Suppliers India | UdyogConnect` : title,
+@@ -112,9 +136,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
+           type: 'website',
+           locale: 'en_IN',
+         },
+-        alternates: {
+-          canonical: `${SITE_URL}/categories/${category.slug || slug}`,
+-        },
++        alternates: indexable
++          ? { canonical: `${SITE_URL}/categories/${category.slug || slug}` }
++          : {},
+         robots: indexable
+           ? { index: true, follow: true }
+           : { index: false, follow: true },
+@@ -230,6 +254,42 @@ export default async function CategoryPage({ params }: Props) {
+     }
+   }
+ 
++  // Requirement: an EXCLUDED category stays reachable at HTTP 200 with
++  // `noindex, follow`; it is not removed and does not 404.
++  //
++  // /categories/public is listing-derived, so a category that has lost its last
++  // public product does not appear there. Falling back to the full category
++  // list lets such a page still render its heading and empty state instead of
++  // turning into a 404. The page says `noindex` because isCategoryIndexable()
++  // sees productCount 0.
++  //
++  // This is DISPLAY ONLY. Products on the page still come from getProducts(),
++  // which returns exactly the publicly visible ones; nothing here makes a
++  // product, listing or seller visible that was not already public, and
++  // /api/products, search, filters and pagination are untouched.
++  if (!category) {
++    try {
++      const allCategories = await getCategories();
++      const normalizedSlug = slug.toLowerCase();
++      const known = allCategories.find(
++        (c) => (c.slug || '').toLowerCase() === normalizedSlug,
++      );
++      if (known) {
++        category = {
++          _id: String(known._id),
++          name: known.name,
++          slug: known.slug ?? slug,
++          description: (known as { description?: string | null }).description ?? null,
++          // No public products reachable through this route -> 0. Never guessed.
++          productCount: 0,
++          listingCount: 0,
++        };
++      }
++    } catch (error) {
++      console.error('Failed to resolve category from the full category list:', error);
++    }
++  }
++
+   // Batch 6: an unknown category address is a genuine 404 (never a soft-404
+   // HTML page rendered with HTTP 200).
+   if (!category) {
+diff --git a/frontend/src/app/sitemap.ts b/frontend/src/app/sitemap.ts
+index 320d093..30a467c 100644
+--- a/frontend/src/app/sitemap.ts
++++ b/frontend/src/app/sitemap.ts
+@@ -27,6 +27,9 @@ interface Category {
+   name: string;
+   slug?: string;
+   updatedAt?: string;
++  // Distinct publicly visible products. Required by the shared indexability
++  // rule so the sitemap submits exactly the URLs the category page indexes.
++  productCount?: number | null;
+ }
+ 
+ interface SitemapCityPair {
+diff --git a/frontend/src/lib/categorySeo.ts b/frontend/src/lib/categorySeo.ts
+index ff05789..ea59bf9 100644
+--- a/frontend/src/lib/categorySeo.ts
++++ b/frontend/src/lib/categorySeo.ts
+@@ -99,3 +99,36 @@ export function categoryCollectionPageJsonLd(input: CategoryJsonLdInput): Record
+ export function isCanonicalCategorySlug(slug: unknown): slug is string {
+   return typeof slug === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(slug) && !/^[a-f0-9]{24}$/.test(slug);
+ }
++
++// ---------------------------------------------------------------------------
++// THE category indexability rule (single definition, 2026-12-19 correction).
++//
++// This predicate decides whether a category URL may be INDEXED. It is the one
++// and only definition, consumed by BOTH:
++//   * the category page's generateMetadata -> robots index/noindex, and
++//   * the sitemap builder -> whether the URL is submitted at all.
++//
++// Keeping them as two rules is the defect this replaces: the sitemap used to
++// submit every category with a valid slug, including categories with no
++// products, while the page told those same URLs `noindex`. A sitemap entry
++// that asks not to be indexed is a contradiction search engines report.
++//
++// A category is indexable when BOTH hold:
++//   1. the slug is a valid canonical slug (so the URL can never be an
++//      ObjectId stub, uppercase, or otherwise non-canonical), and
++//   2. the category lists at least one REAL product (`productCount > 0`,
++//      read from the API; a missing/unusable count is never treated as > 0).
++//
++// This decides INDEXABILITY ONLY. It never removes a category from
++// /api/categories, /categories/public, application navigation or /products,
++// and it never hides a product: an excluded category page still returns
++// HTTP 200 with `noindex, follow` and renders normally.
++export interface CategoryIndexabilityInput {
++  slug?: unknown;
++  productCount?: number | null;
++}
++
++export function isCategoryIndexable(category: CategoryIndexabilityInput): boolean {
++  if (!isCanonicalCategorySlug(category.slug)) return false;
++  return (safeCount(category.productCount) ?? 0) > 0;
++}
+diff --git a/frontend/src/lib/sitemapUrls.ts b/frontend/src/lib/sitemapUrls.ts
+index 413f8b4..131b558 100644
+--- a/frontend/src/lib/sitemapUrls.ts
++++ b/frontend/src/lib/sitemapUrls.ts
+@@ -11,6 +11,8 @@
+ //   and not arbitrarily lowered; the cap is a protocol constraint, not a
+ //   tuning knob.
+ 
++import { isCategoryIndexable } from './categorySeo';
++
+ // Sitemap protocol: a single sitemap file may hold at most 50,000 URLs.
+ export const SITEMAP_PROTOCOL_MAX_URLS = 50000;
+ 
+@@ -58,12 +60,18 @@ export interface CategorySlugSource {
+   slug?: unknown;
+   updatedAt?: unknown;
+   isActive?: unknown;
++  // Real product count for the category, from the same API response the
++  // category page reads. Required by the shared indexability rule.
++  productCount?: number | null;
+ }
+ 
+ export type CategoryIssueKind =
+   | 'missing_slug'
+   | 'invalid_slug'
+   | 'duplicate_slug'
++  // Valid slug but the category page is noindex (no real products), so it is
++  // deliberately not submitted. Reported, never silent.
++  | 'not_indexable'
+   | 'possible_truncation';
+ 
+ export interface CategoryIssue {
+@@ -119,6 +127,27 @@ export function buildCategorySitemapRecords(
+       issues.push({ kind: 'invalid_slug', id, name, slug, detail: 'slug is not a valid canonical slug' });
+       continue;
+     }
++    // INDEXABILITY PARITY (2026-12-19 correction).
++    //
++    // The sitemap must submit a category URL exactly when the category page
++    // says `index`. Both sides call isCategoryIndexable() so the two can never
++    // drift. Before this, the sitemap submitted every category with a valid
++    // slug while the page told product-less categories `noindex` — a
++    // contradiction search engines report as "Submitted URL marked noindex".
++    //
++    // Excluded categories stay fully available: still in /api/categories, in
++    // /categories/public, in navigation, and the page still returns HTTP 200
++    // with `noindex, follow`.
++    if (!isCategoryIndexable(category as { slug?: unknown; productCount?: number | null })) {
++      issues.push({
++        kind: 'not_indexable',
++        id,
++        name,
++        slug,
++        detail: 'category page is noindex (no real products), so the URL is not submitted',
++      });
++      continue;
++    }
+     eligible.push({ slug, updatedAt, id, name });
+   }
+ 
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+index 24b5597..7eaa3ee 100644
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -19,6 +19,10 @@ export interface Category {
+   productCount?: number;
+   listingCount?: number;
+   categoryType?: 'standard' | 'raw_material';
++  // Canonical URL segment. `/api/categories/all` already returns it (often
++  // null until the slug backfill runs); the category page needs it to resolve a
++  // category that has no publicly visible products yet.
++  slug?: string | null;
+ }
+ 
+ export interface TechnicalSpec {
+diff --git a/frontend/tests/seo/canonical-domain.test.mjs b/frontend/tests/seo/canonical-domain.test.mjs
+index 32e985b..09d6a67 100644
+--- a/frontend/tests/seo/canonical-domain.test.mjs
++++ b/frontend/tests/seo/canonical-domain.test.mjs
+@@ -47,7 +47,7 @@ const apiData = new Map([
+     // (a guessed name-slug would not resolve once /categories/{slug}
+     // answers 404 for unknown slugs).
+     categories: [
+-      { name: 'Circuit Breakers', slug: 'circuit-breakers' },
++      { name: 'Circuit Breakers', slug: 'circuit-breakers', productCount: 2 },
+       { name: 'Industrial Pumps' },
+     ],
+   }],
+diff --git a/frontend/tests/seo/category-completeness.test.mjs b/frontend/tests/seo/category-completeness.test.mjs
+index b3a7665..8d52e4d 100644
+--- a/frontend/tests/seo/category-completeness.test.mjs
++++ b/frontend/tests/seo/category-completeness.test.mjs
+@@ -42,9 +42,9 @@ const id = (n) => n.toString(16).padStart(24, '0');
+ 
+ test('every eligible category with a valid slug is included exactly once', () => {
+   const { records, report } = buildCategorySitemapRecords([
+-    { _id: id(1), name: 'Pumps', slug: 'pumps', updatedAt: '2026-01-02T00:00:00Z' },
+-    { _id: id(2), name: 'Safety Products', slug: 'safety-products' },
+-    { _id: id(3), name: 'VFD 2', slug: 'vfd-2' },
++    { _id: id(1), name: 'Pumps', slug: 'pumps', updatedAt: '2026-01-02T00:00:00Z', productCount: 4 },
++    { _id: id(2), name: 'Safety Products', slug: 'safety-products', productCount: 1 },
++    { _id: id(3), name: 'VFD 2', slug: 'vfd-2', productCount: 2 },
+   ]);
+   assert.deepEqual(records.map((r) => r.slug), ['pumps', 'safety-products', 'vfd-2']);
+   assert.equal(report.included, 3);
+@@ -54,10 +54,10 @@ test('every eligible category with a valid slug is included exactly once', () =>
+ 
+ test('a missing slug (absent, null or empty) is reported and no URL is invented', () => {
+   const { records, report } = buildCategorySitemapRecords([
+-    { _id: id(1), name: 'Pumps', slug: 'pumps' },
+-    { _id: id(2), name: 'Cable Glands' },
+-    { _id: id(3), name: 'Fans', slug: null },
+-    { _id: id(4), name: 'Valves', slug: '' },
++    { _id: id(1), name: 'Pumps', slug: 'pumps', productCount: 3 },
++    { _id: id(2), name: 'Cable Glands', productCount: 1 },
++    { _id: id(3), name: 'Fans', slug: null, productCount: 1 },
++    { _id: id(4), name: 'Valves', slug: '', productCount: 1 },
+   ]);
+   assert.deepEqual(records.map((r) => r.slug), ['pumps']);
+   assert.equal(report.complete, false);
+@@ -87,9 +87,9 @@ test('a 24-hex ObjectId-like slug is invalid, since it would collide with /categ
+ 
+ test('duplicate slugs emit no URL for any holder and every holder is reported', () => {
+   const { records, report } = buildCategorySitemapRecords([
+-    { _id: id(1), name: 'Pumps A', slug: 'pumps' },
+-    { _id: id(2), name: 'Pumps B', slug: 'pumps' },
+-    { _id: id(3), name: 'Valves', slug: 'valves' },
++    { _id: id(1), name: 'Pumps A', slug: 'pumps', productCount: 2 },
++    { _id: id(2), name: 'Pumps B', slug: 'pumps', productCount: 3 },
++    { _id: id(3), name: 'Valves', slug: 'valves', productCount: 1 },
+   ]);
+   assert.deepEqual(records.map((r) => r.slug), ['valves']);
+   const dupes = report.issues.filter((i) => i.kind === 'duplicate_slug');
+@@ -99,9 +99,9 @@ test('duplicate slugs emit no URL for any holder and every holder is reported',
+ 
+ test('inactive categories are excluded silently and counted, not reported as errors', () => {
+   const { records, report } = buildCategorySitemapRecords([
+-    { _id: id(1), name: 'Old', slug: 'old', isActive: false },
+-    { _id: id(2), name: 'Live', slug: 'live', isActive: true },
+-    { _id: id(3), name: 'Unset active flag', slug: 'unset-flag' },
++    { _id: id(1), name: 'Old', slug: 'old', isActive: false, productCount: 2 },
++    { _id: id(2), name: 'Live', slug: 'live', isActive: true, productCount: 2 },
++    { _id: id(3), name: 'Unset active flag', slug: 'unset-flag', productCount: 2 },
+   ]);
+   assert.deepEqual(records.map((r) => r.slug), ['live', 'unset-flag']);
+   assert.equal(report.excludedInactive, 1);
+@@ -121,6 +121,7 @@ test('a source at the API row limit is flagged as possibly truncated', () => {
+     _id: id(i + 1),
+     name: `Cat ${i}`,
+     slug: `cat-${i}`,
++    productCount: 1,
+   }));
+   const { report } = buildCategorySitemapRecords(rows);
+   assert.equal(report.complete, false);
+@@ -160,8 +161,8 @@ const categoryUrls = async () =>
+ 
+ test('sitemap() emits valid category URLs and logs missing slugs as an error', async () => {
+   seed([
+-    { _id: id(1), name: 'Pumps', slug: 'pumps' },
+-    { _id: id(2), name: 'Cable Glands' },
++    { _id: id(1), name: 'Pumps', slug: 'pumps', productCount: 2 },
++    { _id: id(2), name: 'Cable Glands', productCount: 1 },
+   ]);
+   const errors = [];
+   const original = console.error;
+@@ -202,9 +203,9 @@ test('sitemap() fails the route in strict mode when completeness cannot be guara
+ 
+ test('sitemap() keeps publishing valid categories in non-strict mode even with issues', async () => {
+   seed([
+-    { _id: id(1), name: 'Pumps A', slug: 'pumps' },
+-    { _id: id(2), name: 'Pumps B', slug: 'pumps' },
+-    { _id: id(3), name: 'Fans', slug: 'fans' },
++    { _id: id(1), name: 'Pumps A', slug: 'pumps', productCount: 2 },
++    { _id: id(2), name: 'Pumps B', slug: 'pumps', productCount: 3 },
++    { _id: id(3), name: 'Fans', slug: 'fans', productCount: 1 },
+   ]);
+   const original = console.error;
+   console.error = () => {};
+diff --git a/frontend/tests/seo/sitemap-category-indexability-parity.test.mjs b/frontend/tests/seo/sitemap-category-indexability-parity.test.mjs
+new file mode 100644
+index 0000000..d6e4a3e
+--- /dev/null
++++ b/frontend/tests/seo/sitemap-category-indexability-parity.test.mjs
+@@ -0,0 +1,129 @@
++// Sitemap <-> category page indexability parity (2026-12-19 correction).
++//
++// THE DEFECT THIS PINS
++// --------------------
++// The sitemap submitted every category with a valid slug while the category
++// page told product-less categories `noindex`. A sitemap URL that asks not to
++// be indexed is a contradiction ("Submitted URL marked noindex" in Search
++// Console).
++//
++// THE RULE (single definition)
++// ----------------------------
++// `isCategoryIndexable()` in lib/categorySeo.ts. BOTH sides call it:
++//   * src/app/categories/[slug]/page.tsx -> generateMetadata robots
++//   * src/lib/sitemapUrls.ts -> buildCategorySitemapRecords
++//
++// These tests run the REAL compiled modules (tests/seo/dist) — no copied
++// logic — and assert the two decisions agree for every category shape.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import Module from 'node:module';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { createRequire } from 'node:module';
++
++const here = path.dirname(fileURLToPath(import.meta.url));
++const dist = path.join(here, 'dist');
++const stub = (name) => path.join(here, 'stubs', name);
++const originalResolve = Module._resolveFilename;
++Module._resolveFilename = function (request, ...rest) {
++  if (request.startsWith('@/')) {
++    return originalResolve.call(this, path.join(dist, request.slice(2)), ...rest);
++  }
++  if (request === 'next/font/google') {
++    return originalResolve.call(this, stub('next-font-google.js'), ...rest);
++  }
++  if (request.endsWith('.css')) {
++    return originalResolve.call(this, stub('empty.js'), ...rest);
++  }
++  return originalResolve.call(this, request, ...rest);
++};
++
++const require = createRequire(import.meta.url);
++const { isCategoryIndexable } = require(path.join(dist, 'lib', 'categorySeo.js'));
++const { buildCategorySitemapRecords } = require(path.join(dist, 'lib', 'sitemapUrls.js'));
++
++// The decision the category page's generateMetadata makes, expressed with the
++// SAME function it calls. Kept as a one-line adapter so this file cannot
++// accidentally re-implement the rule.
++const pageSaysIndex = (category) => isCategoryIndexable(category);
++
++const oid = (n) => String(n).padStart(24, '0');
++const submittedSlugs = (categories) =>
++  buildCategorySitemapRecords(categories).records.map((r) => r.slug);
++
++// ---------------------------------------------------------------------------
++test('sitemap submits ONLY categories the page indexes', () => {
++  const categories = [
++    { _id: oid(1), name: 'Live', slug: 'live', productCount: 12 },
++    { _id: oid(2), name: 'Empty', slug: 'empty', productCount: 0 },
++    { _id: oid(3), name: 'No count', slug: 'no-count' },
++    { _id: oid(4), name: 'ObjectId slug', slug: oid(4), productCount: 5 },
++    { _id: oid(5), name: 'Missing slug', productCount: 5 },
++    { _id: oid(6), name: 'Bad slug', slug: 'Not A Slug', productCount: 5 },
++  ];
++
++  const submitted = submittedSlugs(categories);
++  const indexed = categories.filter(pageSaysIndex).map((c) => c.slug);
++
++  assert.deepEqual(submitted, ['live'], 'only the genuinely indexable category is submitted');
++  assert.deepEqual(submitted, indexed, 'sitemap and page indexability must agree exactly');
++});
++
++test('every category: submitted <=> page says index (exhaustive agreement)', () => {
++  const shapes = [
++    { label: 'products + valid slug', slug: 'a', productCount: 3, expect: true },
++    { label: 'one product', slug: 'b', productCount: 1, expect: true },
++    { label: 'zero products', slug: 'c', productCount: 0, expect: false },
++    { label: 'missing count', slug: 'd', expect: false },
++    { label: 'null count', slug: 'e', productCount: null, expect: false },
++    { label: 'negative count', slug: 'f', productCount: -2, expect: false },
++    { label: 'NaN count', slug: 'g', productCount: NaN, expect: false },
++    { label: 'string count', slug: 'h', productCount: '9', expect: false },
++    { label: 'empty slug', slug: '', productCount: 4, expect: false },
++    { label: 'uppercase slug', slug: 'Live', productCount: 4, expect: false },
++    { label: 'ObjectId slug', slug: oid(7), productCount: 4, expect: false },
++  ];
++
++  for (const shape of shapes) {
++    const category = { _id: oid(1), name: shape.label, slug: shape.slug, productCount: shape.productCount };
++    const pageIndex = pageSaysIndex(category);
++    const submitted = submittedSlugs([category]).length === 1;
++
++    assert.equal(pageIndex, shape.expect, `${shape.label}: page indexability`);
++    assert.equal(submitted, shape.expect, `${shape.label}: sitemap submission`);
++    assert.equal(submitted, pageIndex, `${shape.label}: sitemap and page must agree`);
++  }
++});
++
++test('an excluded category is reported, never silently dropped', () => {
++  const { records, report } = buildCategorySitemapRecords([
++    { _id: oid(1), name: 'Live', slug: 'live', productCount: 2 },
++    { _id: oid(2), name: 'Empty', slug: 'empty', productCount: 0 },
++  ]);
++
++  assert.deepEqual(records.map((r) => r.slug), ['live']);
++  const notIndexable = report.issues.filter((i) => i.kind === 'not_indexable');
++  assert.equal(notIndexable.length, 1, 'the noindex category is reported');
++  assert.equal(notIndexable[0].slug, 'empty');
++  // completeness stays honest: the exclusion is visible, not hidden
++  assert.equal(report.included, 1);
++});
++
++test('a product-less category does not invalidate the whole sitemap (not an error)', () => {
++  // Deliberate exclusion is expected data, not a defect: strict mode must not
++  // fail the route because a category legitimately has no products.
++  const { records } = buildCategorySitemapRecords([
++    { _id: oid(1), name: 'Empty', slug: 'empty', productCount: 0 },
++  ]);
++  assert.deepEqual(records, []);
++});
++
++test('duplicate slugs remain excluded even when both are indexable', () => {
++  const { records, report } = buildCategorySitemapRecords([
++    { _id: oid(1), name: 'A', slug: 'dup', productCount: 3 },
++    { _id: oid(2), name: 'B', slug: 'dup', productCount: 5 },
++  ]);
++  assert.deepEqual(records, [], 'ambiguous slug emits no URL for any holder');
++  assert.ok(report.issues.some((i) => i.kind === 'duplicate_slug'));
++});
+diff --git a/frontend/tests/seo/sitemap-lastmod.test.mjs b/frontend/tests/seo/sitemap-lastmod.test.mjs
+index 9f5ae1b..3364b49 100644
+--- a/frontend/tests/seo/sitemap-lastmod.test.mjs
++++ b/frontend/tests/seo/sitemap-lastmod.test.mjs
+@@ -98,7 +98,7 @@ test('product with no timestamp has no lastmod (never invented)', async () => {
+ test('category without a timestamp has no lastmod', async () => {
+   const restore = mockBackend({
+     products: [],
+-    categories: [{ _id: 'c1', name: 'Pumps', slug: 'pumps' }],
++    categories: [{ _id: 'c1', name: 'Pumps', slug: 'pumps', productCount: 2 }],
+   });
+   try {
+     const entries = await sitemap();
+diff --git a/frontend/tests/seo/sitemap-truncation.test.mjs b/frontend/tests/seo/sitemap-truncation.test.mjs
+index b118164..90df251 100644
+--- a/frontend/tests/seo/sitemap-truncation.test.mjs
++++ b/frontend/tests/seo/sitemap-truncation.test.mjs
+@@ -131,7 +131,7 @@ function seedApi({ products = [], categories = [], pairs = [] } = {}) {
+ test('sitemap() returns static + eligible URLs with no truncation', async () => {
+   seedApi({
+     products: [{ productSlug: 'abb-contactor' }, { productSlug: '' }],
+-    categories: [{ name: 'Circuit Breakers', slug: 'circuit-breakers' }, { name: 'Pumps' }],
++    categories: [{ name: 'Circuit Breakers', slug: 'circuit-breakers', productCount: 2 }, { name: 'Pumps', productCount: 1 }],
+     pairs: [
+       { productSlug: 'abb-contactor', citySlug: 'mumbai', cityEligible: true, priceEligible: true, suppliersEligible: true },
+       { productSlug: 'never', citySlug: 'delhi', cityEligible: false, priceEligible: true, suppliersEligible: true },

@@ -99,3 +99,36 @@ export function categoryCollectionPageJsonLd(input: CategoryJsonLdInput): Record
 export function isCanonicalCategorySlug(slug: unknown): slug is string {
   return typeof slug === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(slug) && !/^[a-f0-9]{24}$/.test(slug);
 }
+
+// ---------------------------------------------------------------------------
+// THE category indexability rule (single definition, 2026-12-19 correction).
+//
+// This predicate decides whether a category URL may be INDEXED. It is the one
+// and only definition, consumed by BOTH:
+//   * the category page's generateMetadata -> robots index/noindex, and
+//   * the sitemap builder -> whether the URL is submitted at all.
+//
+// Keeping them as two rules is the defect this replaces: the sitemap used to
+// submit every category with a valid slug, including categories with no
+// products, while the page told those same URLs `noindex`. A sitemap entry
+// that asks not to be indexed is a contradiction search engines report.
+//
+// A category is indexable when BOTH hold:
+//   1. the slug is a valid canonical slug (so the URL can never be an
+//      ObjectId stub, uppercase, or otherwise non-canonical), and
+//   2. the category lists at least one REAL product (`productCount > 0`,
+//      read from the API; a missing/unusable count is never treated as > 0).
+//
+// This decides INDEXABILITY ONLY. It never removes a category from
+// /api/categories, /categories/public, application navigation or /products,
+// and it never hides a product: an excluded category page still returns
+// HTTP 200 with `noindex, follow` and renders normally.
+export interface CategoryIndexabilityInput {
+  slug?: unknown;
+  productCount?: number | null;
+}
+
+export function isCategoryIndexable(category: CategoryIndexabilityInput): boolean {
+  if (!isCanonicalCategorySlug(category.slug)) return false;
+  return (safeCount(category.productCount) ?? 0) > 0;
+}

@@ -9,7 +9,7 @@
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test:components": "vitest run",
-    "test:seo": "tsc -p tests/seo/tsconfig.seo.json && node --test tests/seo/canonical-domain.test.mjs tests/seo/image-config.test.mjs tests/seo/ssr-product-hero.test.mjs tests/seo/slug-resolution.test.mjs tests/seo/sitemap-truncation.test.mjs tests/seo/sitemap-lastmod.test.mjs tests/seo/cache-tags.test.mjs tests/seo/category-completeness.test.mjs tests/seo/category-seo.test.mjs"
+    "test:seo": "tsc -p tests/seo/tsconfig.seo.json && node --test tests/seo/canonical-domain.test.mjs tests/seo/image-config.test.mjs tests/seo/ssr-product-hero.test.mjs tests/seo/slug-resolution.test.mjs tests/seo/sitemap-truncation.test.mjs tests/seo/sitemap-lastmod.test.mjs tests/seo/cache-tags.test.mjs tests/seo/category-completeness.test.mjs tests/seo/category-seo.test.mjs tests/seo/sitemap-category-indexability-parity.test.mjs"
   },
   "dependencies": {
     "@headlessui/react": "^2.2.9",

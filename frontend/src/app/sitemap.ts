@@ -27,6 +27,9 @@ interface Category {
   name: string;
   slug?: string;
   updatedAt?: string;
+  // Distinct publicly visible products. Required by the shared indexability
+  // rule so the sitemap submits exactly the URLs the category page indexes.
+  productCount?: number | null;
 }
 
 interface SitemapCityPair {

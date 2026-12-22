@@ -1,6 +1,6 @@
 import { Metadata } from 'next';
 import { notFound, permanentRedirect } from 'next/navigation';
-import { getPublicCategories, getProducts } from '@/lib/api';
+import { getCategories, getPublicCategories, getProducts } from '@/lib/api';
 import Link from 'next/link';
 import { Package, Users, ArrowRight, ArrowLeft, Shield, Star } from 'lucide-react';
 import { SITE_URL } from '@/lib/siteUrl';
@@ -10,6 +10,7 @@ import {
   categoryCountLine,
   categoryMetaDescription,
   isCanonicalCategorySlug,
+  isCategoryIndexable,
 } from '@/lib/categorySeo';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || '';
@@ -22,6 +23,9 @@ interface PublicCategory {
   _id: string;
   name: string;
   slug?: string;
+  // Category's own stored description (null when it stores none). Used for
+  // category-specific copy; never generated on the client.
+  description?: string | null;
   productCount: number;
   listingCount: number;
 }
@@ -71,14 +75,55 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   try {
     const categories = await getPublicCategories();
     // Batch 6 final remediation (correction 6): match slugs case-insensitively.
-    const category = categories.find(
+    let category = categories.find(
       (c) => (c.slug || '').toLowerCase() === slug.toLowerCase() || c._id === slug
     );
-    
+
+    // An EXCLUDED category (no public products) is not in the listing-derived
+    // public list, but its page still renders at 200. Resolve it from the full
+    // category list so metadata says `noindex, follow` instead of falling
+    // through to Next's index-friendly default. Must match the render path
+    // exactly, or the page and its robots tag would disagree.
+    if (!category) {
+      try {
+        const allCategories = await getCategories();
+        const known = allCategories.find(
+          (c) => (c.slug || '').toLowerCase() === slug.toLowerCase(),
+        );
+        if (known) {
+          category = {
+            _id: String(known._id),
+            name: known.name,
+            slug: known.slug ?? slug,
+            description: (known as { description?: string | null }).description ?? null,
+            productCount: 0,
+            listingCount: 0,
+          };
+        }
+      } catch {
+        // Fall through: no category -> generic metadata below.
+      }
+    }
+
     if (category) {
       const title = `Buy ${category.name} Online | Suppliers India | UdyogConnect`;
       const description = categoryMetaDescription(category.name, category);
-      
+
+      // INDEXABILITY: the shared rule, not a local one.
+      //
+      // isCategoryIndexable() is the single definition also used by the
+      // sitemap builder (lib/sitemapUrls.ts via app/sitemap.ts), so a category
+      // URL is submitted to search engines exactly when this page says
+      // `index`. A page excluded here still renders at HTTP 200 with
+      // `noindex, follow`, and the category stays in /api/categories and in
+      // navigation.
+      //
+      // Counts come from the API only; nothing is invented here. This decides
+      // INDEXABILITY of this one page. It never changes which products,
+      // listings or sellers are visible: /api/products, search, filters and
+      // pagination are untouched.
+      const indexable = isCategoryIndexable(category);
+
       return {
         title: title.length > 65 ? `${category.name} Suppliers India | UdyogConnect` : title,
         description,
@@ -91,13 +136,12 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
           type: 'website',
           locale: 'en_IN',
         },
-        alternates: {
-          canonical: `${SITE_URL}/categories/${category.slug || slug}`,
-        },
-        robots: {
-          index: true,
-          follow: true,
-        },
+        alternates: indexable
+          ? { canonical: `${SITE_URL}/categories/${category.slug || slug}` }
+          : {},
+        robots: indexable
+          ? { index: true, follow: true }
+          : { index: false, follow: true },
       };
     }
   } catch {}
@@ -207,6 +251,42 @@ export default async function CategoryPage({ params }: Props) {
     } catch (error) {
       console.error('Failed to fetch products:', error);
       products = [];
+    }
+  }
+
+  // Requirement: an EXCLUDED category stays reachable at HTTP 200 with
+  // `noindex, follow`; it is not removed and does not 404.
+  //
+  // /categories/public is listing-derived, so a category that has lost its last
+  // public product does not appear there. Falling back to the full category
+  // list lets such a page still render its heading and empty state instead of
+  // turning into a 404. The page says `noindex` because isCategoryIndexable()
+  // sees productCount 0.
+  //
+  // This is DISPLAY ONLY. Products on the page still come from getProducts(),
+  // which returns exactly the publicly visible ones; nothing here makes a
+  // product, listing or seller visible that was not already public, and
+  // /api/products, search, filters and pagination are untouched.
+  if (!category) {
+    try {
+      const allCategories = await getCategories();
+      const normalizedSlug = slug.toLowerCase();
+      const known = allCategories.find(
+        (c) => (c.slug || '').toLowerCase() === normalizedSlug,
+      );
+      if (known) {
+        category = {
+          _id: String(known._id),
+          name: known.name,
+          slug: known.slug ?? slug,
+          description: (known as { description?: string | null }).description ?? null,
+          // No public products reachable through this route -> 0. Never guessed.
+          productCount: 0,
+          listingCount: 0,
+        };
+      }
+    } catch (error) {
+      console.error('Failed to resolve category from the full category list:', error);
     }
   }
 
@@ -395,6 +475,17 @@ export default async function CategoryPage({ params }: Props) {
               <h2 className="text-xl font-semibold text-gray-900 mb-4">
                 About {category.name}
               </h2>
+              {/* Real category description when the category stores one.
+                  Rendered only if present; never substituted with invented
+                  copy. 3 of 9 production categories carry one today. */}
+              {(() => {
+                const desc = (category.description ?? '').trim();
+                return desc ? (
+                  <p className="text-gray-600 mb-4" data-testid="category-description">
+                    {desc}
+                  </p>
+                ) : null;
+              })()}
               <p className="text-gray-600 mb-4">
                 UdyogConnect connects you with suppliers, manufacturers, and dealers
                 of {category.name} across India. Whether you need bulk quantities for industrial 
