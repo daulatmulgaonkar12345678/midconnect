@@ -9,9 +9,12 @@ seeded product with deliberately mixed seller health:
 - listingCount        = ELIGIBLE active listings (2) — the public number; listings
                         whose seller is banned / deleted / deactivated / unverified /
                         missing are excluded;
-- totalActiveListingCount = ALL active listings (7), internal context only;
-- sellerCount         = DISTINCT ELIGIBLE sellers (1) under the approved
-                        Phase 1 rules — the authoritative supplier count;
+- totalActiveListingCount = ALL active listings (7), internal diagnostic data:
+                        asserted on the service only, and asserted ABSENT from
+                        every public payload;
+- sellerCount         = DISTINCT ELIGIBLE sellers (1) under
+                        publication_eligibility.seller_visibility_gates — the
+                        authoritative supplier count;
 - verifiedSellerCount = eligible sellers with users.gst.verified (1).
 
 Checked on: the seller-stats service, /api/products/{slug}/seo,
@@ -104,32 +107,54 @@ class Seed:
         self.seller_inactive = ObjectId()      # excluded by isActive False
 
     def user_docs(self):
+        # Every field the public seller-visibility rule reads (services.publication_eligibility
+        # .seller_visibility_gates). sellerStatus is NOT a visibility condition.
+        def _common(**over):
+            doc = {
+                "roles": ["seller"],
+                "status": "active",
+                "accountStatus": "active",
+                "isActive": True,
+                "deletedAt": None,
+                "isBanned": False,
+                "isSuspended": False,
+                "gst": {
+                    "number": "27ABCDE1234F1Z5",
+                    "verified": True,
+                    "status": "verified",
+                },
+            }
+            gst_verified = over.pop("gst_verified", True)
+            if not gst_verified:
+                doc["gst"] = {"number": "27ABCDE1234F1Z5", "verified": False,
+                              "status": "pending"}
+            doc.update(over)
+            return doc
+
         return [
-            {"_id": self.seller_ok_verified, "role": "seller", "tag": self.tag,
-             "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
-             "gst": {"verified": True},
+            {**_common(), "_id": self.seller_ok_verified, "tag": self.tag,
+             "sellerStatus": "active",
              "profile": {"city": "pune", "businessName": "Alpha Works"}},
-            {"_id": self.seller_ok_plain, "role": "seller", "tag": self.tag,
-             "isActive": True, "accountStatus": "active", "sellerStatus": "approved",
-             "gst": {"verified": False},
+            {**_common(gst_verified=False), "_id": self.seller_ok_plain, "tag": self.tag,
+             "sellerStatus": "active",
              "profile": {"city": "delhi", "businessName": "Beta Traders"}},
-            {"_id": self.seller_banned, "role": "seller", "tag": self.tag,
-             "isActive": True, "accountStatus": "active", "sellerStatus": "banned",
-             "gst": {"verified": True},
+            {**_common(isBanned=True), "_id": self.seller_banned, "tag": self.tag,
+             "sellerStatus": "banned",
              "profile": {"city": "pune", "businessName": "Banned Co"}},
-            {"_id": self.seller_deleted, "role": "seller", "tag": self.tag,
-             "isActive": True, "accountStatus": "deleted", "sellerStatus": "approved",
-             "gst": {"verified": True},
+            {**_common(accountStatus="deleted"), "_id": self.seller_deleted, "tag": self.tag,
+             "sellerStatus": "active",
              "profile": {"city": "pune", "businessName": "Deleted Co"}},
-            {"_id": self.seller_inactive, "role": "seller", "tag": self.tag,
-             "isActive": False, "accountStatus": "active", "sellerStatus": "approved",
-             "gst": {"verified": True},
+            {**_common(isActive=False), "_id": self.seller_inactive, "tag": self.tag,
+             "sellerStatus": "active",
              "profile": {"city": "pune", "businessName": "Inactive Co"}},
         ]
 
     def product_doc(self):
-        # SEO-approved: a publicly visible product must be APPROVED (publication policy).
-        # Category version gate: stamped with the version of the category it belongs to.
+        # SEO state and the category version are recorded here for the SEO paths, but
+        # neither is a public visibility condition: services.publication_eligibility
+        # .product_failing_gates reads only the record's existence and its deletion
+        # signals (isDeleted / deletedAt). A product of an eligible seller stays public
+        # whether or not its SEO is approved.
         return {"_id": self.product_id, "tag": self.tag, "name": "F1 Widget",
                 "slug": self.slug, "isActive": True, "seoValidationStatus": "APPROVED",
                 "categoryId": self.category_id, "seoCategoryVersion": 1}
@@ -248,7 +273,9 @@ def test_seo_payload_distinguishes_listings_sellers_verified(shared_client, seed
 
     assert data["sellerCount"] == seed.expected["sellerCount"]
     assert data["listingCount"] == seed.expected["listingCount"]
-    assert data["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
+    # totalActiveListingCount is internal diagnostic data and is deliberately not
+    # part of the public SEO payload (see test_publication_policy_remediation_db).
+    assert "totalActiveListingCount" not in data
     assert data["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]
 
     # SEO copy never claims a supplier count below two, and never makes an
@@ -274,7 +301,8 @@ def test_product_detail_counts_are_eligible_sellers_not_cards(shared_client, see
 
     assert data["sellerCount"] == seed.expected["sellerCount"]
     assert data["listingCount"] == seed.expected["listingCount"]
-    assert data["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
+    # Internal diagnostic count: not exposed on this public endpoint.
+    assert "totalActiveListingCount" not in data
     assert data["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]
 
 
@@ -286,5 +314,6 @@ def test_enterprise_summary_matches_authoritative_counts(shared_client, seeded):
 
     assert summary["sellerCount"] == seed.expected["sellerCount"]
     assert summary["listingCount"] == seed.expected["listingCount"]
-    assert summary["totalActiveListingCount"] == seed.expected["totalActiveListingCount"]
+    # Internal diagnostic count: not exposed on this public endpoint.
+    assert "totalActiveListingCount" not in summary
     assert summary["verifiedSellerCount"] == seed.expected["verifiedSellerCount"]
