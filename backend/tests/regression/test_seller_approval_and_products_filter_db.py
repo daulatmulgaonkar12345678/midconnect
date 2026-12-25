@@ -37,17 +37,30 @@ pytestmark = pytest.mark.skipif(
 
 SLUG = "approval-pump-supplier-india"
 
+# A COMPLETE verified GST block. ``gst.number`` is public condition 3: a dict without
+# it ({verified: True, status: "verified"}) satisfies the GST helper but fails the
+# policy, so a fixture written that way makes even the "approved" positive control
+# publicly ineligible and every /api/products card test asserts against nothing.
+GST_VERIFIED = {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}
+
 
 def _run(coro):
     return asyncio.run(coro)
 
 
 async def _seed_seller(db, seller_status, gst, status="active"):
+    """A seller document with all nine public conditions satisfied except where a test
+    overrides them.
+
+    ``isActive`` was missing, which made every seller fail public condition 7 - the
+    "approved seller" positive control was as invisible as the blocked ones, so the
+    /api/products card tests could not tell the two apart.
+    """
     sid = ObjectId()
     await db.users.insert_one({
         "_id": sid, "roles": ["seller"], "isSeller": True, "email": f"{sid}@test.local",
-        "gst": gst, "profile": {"city": "pune"}, "sellerStatus": seller_status,
-        "status": status, "accountStatus": "active",
+        "gst": dict(gst), "profile": {"city": "pune"}, "sellerStatus": seller_status,
+        "status": status, "accountStatus": "active", "isActive": True, "deletedAt": None,
     })
     return sid
 
@@ -59,6 +72,10 @@ async def _seed_category(db):
 
 
 async def _seed_listing(db, seller, product, cat, status="active"):
+    """``city`` and ``categoryName`` are load-bearing: ``GET /api/products`` emits a card
+    through ``product_visibility_stage`` and a ``pricingTiers`` reduce, and a listing
+    missing either resolves to no card at all - which looked exactly like a policy
+    failure until the fixture carried them."""
     await db.sellerListings.insert_one({
         "status": status, "isActive": True, "productId": product, "sellerId": seller,
         "categoryId": cat, "categoryName": "Pumps", "productName": "Approval Pump",
@@ -187,10 +204,16 @@ def test_gst_revoked_seller_listings_restore_without_bypassing_governance():
 
 # ---------------- P2: /products uses the shared seller predicate ----------------
 
-def test_products_excludes_pending_seller_with_verified_gst():
+def test_products_includes_pending_seller_with_verified_gst():
+    """``sellerStatus`` pending is NOT a visibility condition.
+
+    The product must appear, because its seller satisfies all nine public conditions.
+    Approval still decides whether that seller may publish anything new
+    (``seller_is_publishable`` is False) - the two questions stay apart.
+    """
     async def seed(db):
-        pending = await _seed_seller(db, "pending", {"status": "verified", "verified": True})
-        approved = await _seed_seller(db, "approved", {"status": "verified", "verified": True})
+        pending = await _seed_seller(db, "pending", dict(GST_VERIFIED))
+        approved = await _seed_seller(db, "approved", dict(GST_VERIFIED))
         cat = await _seed_category(db)
         bad_product = await _seed_product(db, cat)
         await db.products.update_one({"_id": bad_product}, {"$set": {"slug": "pending-only-pump"}})
@@ -205,12 +228,55 @@ def test_products_excludes_pending_seller_with_verified_gst():
         return bad_product, good_product
 
     async def check(client, db, ids):
-        bad, good = ids
+        pending_product, good = ids
+        stored = await db.users.find_one({"gst.number": "27AAAAA0000A1Z5",
+                                          "sellerStatus": "pending"})
+        assert pe.seller_is_publicly_visible(stored) is True
+        assert pe.seller_is_publishable(stored) is False, "approval still gates publishing"
         resp = await client.get("/api/products")
         assert resp.status_code == 200, resp.text
         visible = _public_product_ids(resp.json())
         assert str(good) in visible, "approved seller's listing must appear"
-        assert str(bad) not in visible, "pending seller's listing must not appear in /products"
+        assert str(pending_product) in visible, (
+            "sellerStatus pending is authorization, not a public visibility condition"
+        )
+
+    _run(_with_app(seed, check))
+
+
+def test_products_excludes_seller_failing_a_public_condition_but_keeps_approval_separate():
+    """The mirror image: a seller that IS approved but fails a public condition.
+
+    Being approved is not enough to be seen; GST verification is still enforced.
+    """
+    async def seed(db):
+        approved_but_unverified = await _seed_seller(
+            db, "approved", {"number": "27AAAAA0000A1Z5", "status": "pending", "verified": False},
+        )
+        approved = await _seed_seller(db, "approved", dict(GST_VERIFIED))
+        cat = await _seed_category(db)
+        hidden = await _seed_product(db, cat)
+        await db.products.update_one({"_id": hidden}, {"$set": {"slug": "unverified-approved-pump"}})
+        await _seed_listing(db, approved_but_unverified, hidden, cat)
+        good_product = ObjectId()
+        await db.products.insert_one({
+            "_id": good_product, "name": "Visible Pump", "slug": "visible-approved-pump",
+            "categoryId": cat, "isActive": True, "status": "active",
+            "seoValidationStatus": "APPROVED", "seoCategoryVersion": 1,
+        })
+        await _seed_listing(db, approved, good_product, cat)
+        return hidden, good_product
+
+    async def check(client, db, ids):
+        hidden, good = ids
+        stored = await db.users.find_one({"gst.verified": False})
+        assert pe.seller_is_publicly_visible(stored) is False, "GST must still gate visibility"
+        assert pe.seller_is_publishable(stored) is False, "GST must still gate publishing"
+        resp = await client.get("/api/products")
+        assert resp.status_code == 200, resp.text
+        visible = _public_product_ids(resp.json())
+        assert str(good) in visible
+        assert str(hidden) not in visible, "an approved seller without verified GST stays hidden"
 
     _run(_with_app(seed, check))
 
@@ -222,11 +288,16 @@ def test_products_hides_non_publishable_sellers_and_ignores_their_prices(blocked
     Positive control: an approved, GST-verified seller's listing is visible.
     Shared product: a blocked seller lists the same product at a lower price (1 vs 42);
     the card must show sellerCount 1 and minPrice 42, not the blocked price.
-    Governance-style fields are written as the app writes them (sellerStatus plus
-    top-level status and isSuspended/isBanned flags where applicable).
+
+    Only the governance values are expected to hide the seller. ``rejected`` and
+    ``pending`` are ``sellerStatus`` values - seller APPROVAL, which is authorization to
+    publish and never a public visibility condition - so a seller carrying them with all
+    nine public conditions met stays visible. The two are kept in this matrix because the
+    card must show the same counts and prices either way; only the eligibility differs,
+    which ``expect_eligible`` records explicitly instead of hiding it in the fixture.
     """
     async def seed(db):
-        approved = await _seed_seller(db, "approved", {"status": "verified", "verified": True})
+        approved = await _seed_seller(db, "approved", dict(GST_VERIFIED))
         blocked_fields = {"sellerStatus": blocked_status}
         if blocked_status == "suspended":
             blocked_fields.update({"status": "suspended", "isSuspended": True})
@@ -235,8 +306,9 @@ def test_products_hides_non_publishable_sellers_and_ignores_their_prices(blocked
         blocked = ObjectId()
         await db.users.insert_one({
             "_id": blocked, "roles": ["seller"], "isSeller": True, "email": f"{blocked}@test.local",
-            "gst": {"status": "verified", "verified": True}, "profile": {"city": "pune"},
-            "accountStatus": "active", "status": "active", **blocked_fields,
+            "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
+            "profile": {"city": "pune"}, "accountStatus": "active", "status": "active",
+            "isActive": True, "deletedAt": None, **blocked_fields,
         })
         cat = await _seed_category(db)
         shared = ObjectId()
@@ -266,6 +338,8 @@ def test_products_hides_non_publishable_sellers_and_ignores_their_prices(blocked
         })
         return shared, blocked_only
 
+    expect_eligible = blocked_status not in ("suspended", "banned")
+
     async def check(client, db, ids):
         shared, blocked_only = ids
         resp = await client.get("/api/products")
@@ -273,19 +347,35 @@ def test_products_hides_non_publishable_sellers_and_ignores_their_prices(blocked
         payload = resp.json()
         items = payload if isinstance(payload, list) else payload.get("products", [])
         by_id = {str(p.get("_id") or p.get("id")): p for p in items if isinstance(p, dict)}
-        assert str(blocked_only) not in by_id, f"{blocked_status} seller's only product must not appear"
         card = by_id.get(str(shared))
         assert card is not None, "product with an approved seller must still show"
-        assert card["sellerCount"] == 1, f"{blocked_status} seller must not count"
-        assert card["minPrice"] == 42, f"{blocked_status} seller's 1-unit price must not set the minimum"
+        if expect_eligible:
+            # Unapproved but publicly eligible: visible, and it does count.
+            assert str(blocked_only) in by_id, (
+                f"{blocked_status} is seller approval, not a visibility condition"
+            )
+            assert card["sellerCount"] == 2, f"{blocked_status} is publicly eligible and must count"
+            assert card["minPrice"] == 1, "the eligible seller's lower price sets the minimum"
+        else:
+            assert str(blocked_only) not in by_id, (
+                f"{blocked_status} seller's only product must not appear"
+            )
+            assert card["sellerCount"] == 1, f"{blocked_status} seller must not count"
+            assert card["minPrice"] == 42, (
+                f"{blocked_status} seller's 1-unit price must not set the minimum"
+            )
 
     _run(_with_app(seed, check))
 
 
 def test_products_card_counts_and_prices_exclude_non_publishable_sellers():
     async def seed(db):
-        approved = await _seed_seller(db, "approved", {"status": "verified", "verified": True})
-        blocked = await _seed_seller(db, "active", {"status": "verified", "verified": True}, status="suspended")
+        approved = await _seed_seller(db, "approved", dict(GST_VERIFIED))
+        # Approved sellerStatus, but top-level status suspended: a PUBLIC condition, so
+        # this is the seller that must be excluded. It used to be written as
+        # sellerStatus="active" + status="suspended", which conflated the two questions.
+        blocked = await _seed_seller(db, "approved", dict(GST_VERIFIED),
+                                     status="suspended")
         cat = await _seed_category(db)
         product = ObjectId()
         await db.products.insert_one({

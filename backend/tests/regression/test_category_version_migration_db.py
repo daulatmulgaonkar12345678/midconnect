@@ -95,9 +95,14 @@ async def _seed(db, *, cat_version=3, cat_name="Pumps", stamp=None, status="APPR
 
 async def _seed_listing(db, product_id, *, gst_verified=True, seller_status="active"):
     seller_id = ObjectId()
+    # A publicly eligible seller: all nine conditions of
+    # services.publication_eligibility.seller_visibility_gates. sellerStatus keeps
+    # the approval-style value the caller passes; it is not a visibility condition.
     await db.users.insert_one({
-        "_id": seller_id, "gst": {"verified": gst_verified},
-        "sellerStatus": seller_status, "status": seller_status,
+        "_id": seller_id, "roles": ["seller"], "isSeller": True,
+        "gst": {"verified": gst_verified, "number": "27AAAAA0000A1Z5", "status": "verified"},
+        "sellerStatus": seller_status, "status": "active",
+        "accountStatus": "active", "isActive": True, "deletedAt": None,
     })
     await db.sellerListings.insert_one({
         "_id": ObjectId(), "productId": product_id, "sellerId": seller_id,
@@ -316,10 +321,17 @@ def test_18_public_visibility_consistent_with_migration():
     async def scenario(db):
         _, pid = await _seed(db, cat_version=3, stamp=None)
         await _seed_listing(db, pid, gst_verified=True, seller_status="active")
-        assert pid not in await pe.publicly_listed_product_ids(db)  # hidden before
+        # The category SEO version is NOT a visibility condition
+        # (publication_eligibility / listed_product_ids both document that), so an
+        # unstamped category version cannot hide an already eligible product.
+        assert pid in await pe.publicly_listed_product_ids(db)
         await mig.execute_restamp_batch(db)
-        assert pid in await pe.publicly_listed_product_ids(db)      # visible after
-        # Sitemap/public paths use the same predicate: a blocked seller stays hidden.
+        # Nor does restamping grant visibility: it was already public and stays public.
+        assert pid in await pe.publicly_listed_product_ids(db)
+        # Sitemap/public paths use the same predicate: a real governance block
+        # (public condition 9) still hides the product. Approval status cannot.
         await db.users.update_many({}, {"$set": {"sellerStatus": "suspended"}})
+        assert pid in await pe.publicly_listed_product_ids(db)
+        await db.users.update_many({}, {"$set": {"isSuspended": True}})
         assert pid not in await pe.publicly_listed_product_ids(db)
     _run(scenario)

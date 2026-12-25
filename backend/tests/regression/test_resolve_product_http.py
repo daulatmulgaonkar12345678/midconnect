@@ -125,7 +125,14 @@ def _seed_case(tag: str, *, product_overrides: dict, with_seller: bool, seller_g
         seller_id = ObjectId()
         gst = ({"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True}
                if seller_gst_ok else {"number": None, "status": "unverified", "verified": False})
-        docs["users"].append({"_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True, "sellerStatus": "active", "gst": gst})
+        # A publicly eligible seller: the nine conditions of
+        # services.publication_eligibility.seller_visibility_gates. sellerStatus
+        # (approval) is deliberately not one of them.
+        docs["users"].append({
+            "_id": seller_id, "tag": tag, "roles": ["seller"], "isSeller": True,
+            "sellerStatus": "active", "status": "active", "accountStatus": "active",
+            "isActive": True, "deletedAt": None, "gst": gst,
+        })
         docs["sellerListings"].append({
             "tag": tag, "productId": pid, "sellerId": seller_id,
             "status": "active", "isActive": True, "moq": 1,
@@ -194,16 +201,22 @@ def test_approved_with_eligible_seller_returns_seo_payload(base_url, seed):
     assert body["redirect"]["canonicalUrl"] == f"https://udyogconnect.in/products/{p['slug']}"
 
 
-def test_pending_product_is_hidden(base_url, seed):
+def test_pending_product_with_eligible_seller_is_visible(base_url, seed):
+    """SEO approval is not a visibility condition: the payload is served."""
     import requests
     p = seed("rppend", product_overrides={"seoValidationStatus": "PENDING"}, with_seller=True)
-    _assert_hidden(requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30))
+    resp = requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["product"]["seoTitle"] == SEO_TITLE
 
 
-def test_rejected_product_is_hidden(base_url, seed):
+def test_rejected_product_with_eligible_seller_is_visible(base_url, seed):
+    """A rejected SEO approval is not a visibility condition either."""
     import requests
     p = seed("rprej", product_overrides={"seoValidationStatus": "REJECTED"}, with_seller=True)
-    _assert_hidden(requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30))
+    resp = requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["product"]["seoTitle"] == SEO_TITLE
 
 
 def test_deleted_product_is_hidden(base_url, seed):
@@ -218,10 +231,13 @@ def test_soft_deleted_by_timestamp_is_hidden(base_url, seed):
     _assert_hidden(requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30))
 
 
-def test_inactive_product_is_hidden(base_url, seed):
+def test_inactive_product_with_eligible_seller_is_visible(base_url, seed):
+    """An inactive-but-published product is shown: the listing decides, not isActive."""
     import requests
     p = seed("rpina", product_overrides={"isActive": False}, with_seller=True)
-    _assert_hidden(requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30))
+    resp = requests.get(f"{base_url}{ROUTE}/{p['slug']}", timeout=30)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["product"]["seoTitle"] == SEO_TITLE
 
 
 def test_approved_without_eligible_seller_is_hidden(base_url, seed):

@@ -307,3 +307,140 @@ def test_nine_conditions_each_hide_a_seller():
     for label, override in failures.items():
         doc = {**NINE_CONDITIONS, **override}
         assert seller_is_publicly_visible(doc) is False, f"condition not enforced: {label}"
+
+
+
+# =====================================================================
+# A-I: the nine public conditions versus everything that must NOT gate them
+# =====================================================================
+# Each case seeds a seller that satisfies all nine public conditions and then varies one
+# non-public field. The product must stay publicly served: the detail route by slug,
+# discovery, and the enterprise endpoint.
+#
+# ``canLogin=False`` (D) is tested only in this combination and says nothing about
+# authorization: server.py's ``require_auth`` rejects ``canLogin == False``, so such an
+# account cannot log in or publish. The distinction is the point - a listing published
+# while the account could log in stays publicly visible afterwards. Conditions E and F
+# (a half-verified GST block) belong to the ineligible side and live below with them.
+
+NON_PUBLIC_FIELDS = [
+    ("sellerStatus-pending", {"sellerStatus": "pending"}),
+    ("sellerStatus-rejected", {"sellerStatus": "rejected"}),
+    ("sellerStatus-missing", {"sellerStatus": None}),
+    ("sellerStatus-legacy-verified", {"sellerStatus": "verified"}),
+    ("seo-approval-absent", {}),
+    ("seo-approval-rejected", {}),
+    ("seo-approval-stale", {}),
+    ("profileComplete-false", {"profileComplete": False}),
+    ("subscription-none", {"subscriptionStatus": "none", "plan": None}),
+    ("canLogin-false", {"canLogin": False}),
+    ("email-unverified", {"isEmailVerified": False, "emailVerified": False}),
+    ("email-verification-missing", {}),
+]
+
+SEO_STATES = {
+    "seo-approval-absent": {},
+    "seo-approval-rejected": {"seoValidationStatus": "REJECTED"},
+    "seo-approval-stale": {"seoValidationStatus": "APPROVED", "seoContentVersion": "cv2",
+                           "seoValidatedContentVersion": "cv1"},
+}
+
+
+@pytest.mark.parametrize("label,overrides", NON_PUBLIC_FIELDS, ids=[c[0] for c in NON_PUBLIC_FIELDS])
+def test_non_public_field_never_hides_an_eligible_sellers_product(label, overrides):
+    """A, B, C, D: approval, SEO, email verification and canLogin must not gate visibility."""
+    from services.publication_eligibility import seller_is_publicly_visible
+
+    async def seed(db):
+        cat = await _category(db)
+        seller_fields = {**NINE_CONDITIONS, **overrides}
+        # A missing value must be MISSING, not stored as null under that key.
+        seller = {k: v for k, v in seller_fields.items() if v is not None}
+        slug = f"nonpublic-{uuid.uuid4().hex[:6]}"
+        sid = await _seller(db, **seller)
+        pid = await _product(db, name="Non Public Pump", cat=cat, slug=slug,
+                             **SEO_STATES.get(label, {}))
+        await _listing(db, pid=pid, sid=sid, cat=cat)
+        stored = await db.users.find_one({"_id": sid})
+        return slug, pid, seller_is_publicly_visible(stored)
+
+    async def check(client, db, ctx):
+        slug, pid, eligible = ctx
+        assert eligible is True, f"the fixture must be publicly eligible; {slug} was not"
+        detail = await client.get(f"/api/products/detail/{slug}")
+        assert detail.status_code == 200, (
+            f"{label} wrongly hid the product: {detail.status_code} {detail.text[:200]}"
+        )
+        search = (await client.get("/api/products/search", params={"q": "Non Public"})).json()
+        assert any(r.get("slug") == slug for r in search), f"{label} hid it from discovery"
+        return True
+
+    assert _run(_with_app(seed, check)) is True
+
+
+@pytest.mark.parametrize("label,overrides", [
+    ("gst-status-verified-flag-false",
+     {"gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": False}}),
+    ("gst-status-verified-flag-missing",
+     {"gst": {"number": "27AAAAA0000A1Z5", "status": "verified"}}),
+    ("gst-flag-true-number-missing",
+     {"gst": {"status": "verified", "verified": True}}),
+    ("gst-flag-true-number-empty",
+     {"gst": {"number": "", "status": "verified", "verified": True}}),
+    ("gst-flag-true-status-missing",
+     {"gst": {"number": "27AAAAA0000A1Z5", "verified": True}}),
+    ("gst-flag-true-status-pending",
+     {"gst": {"number": "27AAAAA0000A1Z5", "status": "pending", "verified": True}}),
+], ids=["e-flag-false", "e-flag-missing", "f-number-missing", "f-number-empty",
+        "f-status-missing", "f-status-pending"])
+def test_half_verified_gst_is_not_publicly_eligible(label, overrides):
+    """E and F: the two GST representations do not substitute for one another.
+
+    A verified status without the Boolean flag (E), or the flag without a number or a
+    verified status (F), leaves the seller publicly ineligible - and the product is
+    then not served at all.
+    """
+    from services.publication_eligibility import seller_is_publicly_visible
+
+    async def seed(db):
+        cat = await _category(db)
+        slug = f"halfgst-{uuid.uuid4().hex[:6]}"
+        sid = await _seller(db, **{**NINE_CONDITIONS, **overrides})
+        pid = await _product(db, name="Half GST Pump", cat=cat, slug=slug)
+        await _listing(db, pid=pid, sid=sid, cat=cat)
+        stored = await db.users.find_one({"_id": sid})
+        return slug, seller_is_publicly_visible(stored)
+
+    async def check(client, db, ctx):
+        slug, eligible = ctx
+        assert eligible is False, "a half-verified GST block must not be publicly eligible"
+        detail = await client.get(f"/api/products/detail/{slug}")
+        assert detail.status_code == 404, (
+            f"{label} published an ineligible seller's product: {detail.status_code}"
+        )
+        search = (await client.get("/api/products/search", params={"q": "Half GST"})).json()
+        assert not any(r.get("slug") == slug for r in search), label
+        return True
+
+    assert _run(_with_app(seed, check)) is True
+
+
+def test_authorization_still_refuses_every_non_publishable_state():
+    """I: none of the above loosened who may publish."""
+    from services.publication_eligibility import seller_is_publishable
+
+    base = {**NINE_CONDITIONS, "sellerStatus": "approved"}
+    assert seller_is_publishable(base) is True
+    for label, override in {
+        "pending approval": {"sellerStatus": "pending"},
+        "no approval": {"sellerStatus": None},
+        "suspended": {"status": "suspended"},
+        "banned flag": {"isBanned": True},
+        "deleted account": {"accountStatus": "deleted"},
+        "inactive": {"isActive": False},
+        "gst unverified": {"gst": {"number": "27AAAAA0000A1Z5", "status": "pending",
+                                   "verified": False}},
+        "no seller role": {"roles": ["buyer"]},
+    }.items():
+        doc = {k: v for k, v in {**base, **override}.items() if v is not None}
+        assert seller_is_publishable(doc) is False, f"{label} must not be able to publish"

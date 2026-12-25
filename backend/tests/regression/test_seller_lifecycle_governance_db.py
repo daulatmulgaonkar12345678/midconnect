@@ -32,7 +32,9 @@ pytestmark = pytest.mark.skipif(
     reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
 )
 
-GST_OK = {"verified": True, "status": "verified"}
+# ``gst.number`` is public condition 3. Without it no seller in this file is publicly
+# eligible, which silently turned test 9 below into "nobody is admitted".
+GST_OK = {"verified": True, "number": "27AAAAA0000A1Z5", "status": "verified"}
 
 
 def _run(coro):
@@ -53,8 +55,16 @@ async def _with_db(fn):
             client.close()
 
 
+# The account lifecycle half of the nine public conditions. Without it no seller in this
+# file is publicly eligible, so test 9 below measured "nobody is admitted" rather than the
+# question it asks. Governance tests 1-8 only read stored governance fields, so they are
+# unaffected by the addition.
+PUBLIC_ACCOUNT = {"status": "active", "accountStatus": "active", "isActive": True, "deletedAt": None}
+
+
 def _seller(**fields):
-    base = {"_id": ObjectId(), "roles": ["seller"], "isSeller": True, "gst": dict(GST_OK)}
+    base = {"_id": ObjectId(), "roles": ["seller"], "isSeller": True, "gst": dict(GST_OK),
+            **PUBLIC_ACCOUNT}
     base.update(fields)
     return base
 
@@ -230,9 +240,9 @@ def test_repeated_ban_changes_nothing():
 #    update document (static check on the route literal, see test below).
 
 
-# 9. Public consumers: a seller with missing sellerStatus is NOT admitted by the
-#    city eligibility pipeline (run against the disposable DB, real results).
-def test_city_pipeline_excludes_missing_sellerstatus_and_admits_approved():
+# 9. Public consumers: the city eligibility pipeline applies the nine PUBLIC conditions and
+#    ignores sellerStatus approval (run against the disposable DB, real results).
+def test_city_pipeline_admits_sellers_regardless_of_sellerstatus_approval():
     from services.city_eligibility_service import fetch_eligible_pairs
 
     async def go(db):
@@ -241,6 +251,8 @@ def test_city_pipeline_excludes_missing_sellerstatus_and_admits_approved():
         pid = ObjectId()
         await db.products.insert_one({
             "_id": pid, "name": "p", "slug": "p-" + uuid.uuid4().hex[:6], "isActive": True,
+            # ``product.slug`` is what the city pipeline groups by; without it the product
+            # yields no (slug, city) pair and the test below asserts about nothing.
             "seoValidationStatus": "APPROVED", "categoryId": cat, "seoCategoryVersion": 1,
         })
         missing = _seller(status="active", profile={"city": "Pune"})
@@ -255,9 +267,15 @@ def test_city_pipeline_excludes_missing_sellerstatus_and_admits_approved():
         return await fetch_eligible_pairs(db, ["pune"], 100)
 
     pairs = _run(_with_db(go))
-    # Only the approved seller counts; the missing-sellerStatus seller is excluded.
+    # BOTH count. This asserted the opposite - "only the approved seller counts" - which
+    # contradicted the public policy: sellerStatus approval is authorization to publish and
+    # is not one of the nine visibility conditions, so a seller with no sellerStatus at all
+    # that meets the nine conditions is publicly eligible. The exclusion this test was
+    # written for is still covered by the conditions that DO gate: see
+    # test_release_visibility_seo_independence_db.test_half_verified_gst_is_not_publicly_eligible.
     assert len(pairs) == 1
-    assert pairs[0]["suppliersEligible"] is False  # 1 eligible seller, needs >= 2
+    assert pairs[0]["listings"] == 2, "both sellers' listings are publicly visible"
+    assert pairs[0]["suppliersEligible"] is True, "two distinct publicly eligible sellers"
     assert pairs[0]["cityEligible"] is True
 
 
@@ -278,12 +296,18 @@ def test_warn_does_not_grant_publication_eligibility():
     assert pe.seller_is_publishable(after) is False
 
 
-# 11. Python and Mongo aggregation eligibility agree for lifecycle states.
+# 11. Python and Mongo aggregation eligibility agree.
+#
+# The Python predicate to compare against is the PUBLIC one: ``publishable_seller_match``
+# emits the nine public conditions and says nothing about ``sellerStatus``. Comparing it
+# with ``seller_is_publishable`` (authorization) was a false parity claim - it holds only
+# while sellerStatus happens to be approved, and the whole point of the lifecycle states
+# below is that it is not. Authorization's extra condition is covered by the second test.
 @pytest.mark.parametrize("state", ["approved", "active", "pending", "suspended", "banned", None])
 def test_python_and_mongo_agree_for_lifecycle_states(state):
     fields = {} if state is None else {"sellerStatus": state}
     doc = _seller(**fields)
-    py = pe.seller_is_publishable(dict(doc))
+    py = pe.seller_is_publicly_visible(dict(doc))
 
     async def go(db):
         await db.users.insert_one(dict(doc))
@@ -295,6 +319,17 @@ def test_python_and_mongo_agree_for_lifecycle_states(state):
         return len(rows) == 1
 
     assert py is _run(_with_db(go)), state
+
+
+@pytest.mark.parametrize("state", ["approved", "active", "pending", "suspended", "banned", None])
+def test_sellerstatus_approval_is_the_only_authorization_gap(state):
+    """Authorization refuses exactly what approval refuses, and visibility never does."""
+    fields = {} if state is None else {"sellerStatus": state}
+    doc = _seller(**fields)
+    public = pe.seller_is_publicly_visible(dict(doc))
+    authorized = pe.seller_is_publishable(dict(doc))
+    assert public is True, f"{state}: the nine public conditions all hold"
+    assert authorized is (pe.seller_status_state(dict(doc)) == "ok"), state
 
 
 # 8. Seller creation initializes pending (exact literal in the become-seller route).
