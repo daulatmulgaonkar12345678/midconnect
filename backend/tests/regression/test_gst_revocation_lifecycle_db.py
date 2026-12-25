@@ -71,8 +71,12 @@ async def _seller_visible(db, seller_id, product_id):
 def test_gst_revoke_then_reverify_lifecycle():
     async def scenario(db):
         seller_id, product_id = ObjectId(), ObjectId()
+        # A publicly eligible seller: all nine conditions of
+        # services.publication_eligibility.seller_visibility_gates. sellerStatus is
+        # not one of them, so the GST lifecycle alone decides visibility here.
         await db.users.insert_one({
             "_id": seller_id, "roles": ["seller"], "isSeller": True, "sellerStatus": "active",
+            "status": "active", "accountStatus": "active", "isActive": True, "deletedAt": None,
             "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
         })
         await db.products.insert_one({"_id": product_id, "name": "p", "slug": "p-1", "isActive": True})

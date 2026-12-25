@@ -255,7 +255,9 @@ class TestCityPageSupplyGate:
             sellers = {}
             overrides = {
                 "deleted": {"accountStatus": "deleted"},
-                "suspended": {"sellerStatus": "suspended"},
+                # Real governance block (public condition 9), not sellerStatus:
+                # approval status must not hide an otherwise eligible seller.
+                "suspended": {"isSuspended": True},
                 "inactive": {"isActive": False},
             }
             # Canonical seller city is profile.city (top-level city is fallback only).
@@ -269,10 +271,12 @@ class TestCityPageSupplyGate:
             for name in sellers_names:
                 uid = ObjectId()
                 await self.db.users.insert_one({
-                    "_id": uid, "role": "seller", "tag": self.tag,
-                    "isActive": True, "accountStatus": "active",
-                    # Publication policy requires GST verification for public supply.
-                    "gst": {"verified": True, "status": "verified"}, "sellerStatus": "active",
+                    "_id": uid, "roles": ["seller"], "tag": self.tag,
+                    "isActive": True, "accountStatus": "active", "status": "active",
+                    # Publication policy (the nine public conditions): seller role,
+                    # GST verified + numbered + status verified, active account.
+                    "gst": {"verified": True, "number": "27AAAAA0000A1Z5", "status": "verified"},
+                    "sellerStatus": "active",
                     "profile": {"city": seller_city[name]}, **overrides.get(name, {}),
                 })
                 sellers[name] = uid
@@ -287,8 +291,10 @@ class TestCityPageSupplyGate:
             })
 
             def listing(seller, city, price):
+                # A published listing: status == "active" AND isActive is True.
                 return {
-                    "tag": self.tag, "status": "active", "sellerId": sellers[seller],
+                    "tag": self.tag, "status": "active", "isActive": True,
+                    "sellerId": sellers[seller],
                     "productId": pid, "city": city,
                     "pricingTiers": [{"pricePerUnit": price}],
                 }

@@ -121,7 +121,9 @@ def test_platform_admin_bypasses_role_lookup():
 
 def test_seller_account_keeps_existing_permission():
     db = _db_roles(find_exc=RuntimeError("must not be called"))
-    seller = {"_id": "s1", "accountType": "seller"}
+    # Seller identity is role membership: `accountType` alone is documented as
+    # never sufficient (services/account/account_type.is_seller_account).
+    seller = {"_id": "s1", "accountType": "seller", "roles": ["seller"]}
     assert _run(permissions.check_user_permission(db, seller, "view_reports")) is True
     db.roles.find_one.assert_not_awaited()
 

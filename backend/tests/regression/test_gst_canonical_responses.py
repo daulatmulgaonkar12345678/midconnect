@@ -288,19 +288,28 @@ def catalog_client():
 @pytest.mark.parametrize(
     "gst_fields, expected",
     [
-        ({"gst": {"verified": True}}, True),
-        ({"gst": {"verified": False}}, False),
+        # Only gst.verified varies, so each case isolates the canonical Boolean.
+        # The negative cases are still genuinely ineligible, for the GST condition.
+        ({"gst": {"verified": True, "number": "27AAAAA0000A1Z5", "status": "verified"}}, True),
+        ({"gst": {"verified": False, "number": "27AAAAA0000A1Z5", "status": "verified"}}, False),
         ({}, False),
         ({"gst": {}}, False),
-        ({"gst": {"verified": "true"}}, False),
-        ({"gst": {"verified": None}}, False),
+        ({"gst": {"verified": "true", "number": "27AAAAA0000A1Z5", "status": "verified"}}, False),
+        ({"gst": {"verified": None, "number": "27AAAAA0000A1Z5", "status": "verified"}}, False),
     ],
 )
 def test_seller_catalog_returns_actual_boolean(catalog_client, gst_fields, expected):
     # Public catalog enforces publication policy: only GST-verified sellers are
     # public (200, gstVerified True). Any other seller returns the same 404 as a
     # missing seller, so no private seller data is exposed.
-    _CATALOG_SELLER["doc"] = {"_id": ObjectId(), "companyName": "A", "sellerStatus": "active", **gst_fields}
+    # Satisfy the OTHER eight public conditions so each case isolates the
+    # canonical GST Boolean; only ``gst_fields`` varies per case.
+    _CATALOG_SELLER["doc"] = {
+        "_id": ObjectId(), "companyName": "A", "sellerStatus": "active",
+        "roles": ["seller"], "isSeller": True, "status": "active",
+        "accountStatus": "active", "isActive": True,
+        **gst_fields,
+    }
     resp = catalog_client.get("/api/seller-catalog/some-slug")
     if expected:
         assert resp.status_code == 200, resp.text
