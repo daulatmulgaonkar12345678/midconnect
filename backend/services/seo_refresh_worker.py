@@ -11,9 +11,22 @@ For each claimed job it:
   3. records freshness markers on the product (seoSourceUpdatedAt, seoFreshAt),
   4. marks the job complete via the queue's stale-write-safe ``complete``.
 
-Failures are classified:
-  * retryable (database/network/unknown) -> RETRY with backoff, or FAILED at max
-  * permanent (product no longer exists) -> FAILED immediately
+Failures are classified (D3, 2026-12-20). Each outcome records ``failureClass`` on
+the job so the three cases are distinguishable in the queue and in the logs:
+
+  * permanent  -- the job can never succeed for this input: product deleted, product
+                  has no name to generate from, malformed id, unsupported entity.
+                  FAILED immediately with ``failureReason`` set; never retried.
+  * transient  -- database/network/unknown fault, or the source changed while SEO
+                  was generated. RETRY with the documented bounded backoff, then
+                  FAILED with ``retryExhausted`` once maxAttempts is reached.
+  * quality    -- generation succeeded but the quality gate REJECTED the text. The
+                  REJECTED status and ``seoAttemptedVersion`` are persisted on the
+                  product, nothing is retried, and the product is retried only when
+                  its source changes or a newer SEO version is released.
+
+A quality rejection is NOT a retryable failure: re-running the same generation on
+the same source would produce the same rejected text.
 
 Processing a job more than once is safe: regeneration is a pure function of the
 current product, and the markers only move forward to the source timestamp.
@@ -40,6 +53,7 @@ from services import seo_cache_invalidation
 from services import seo_refresh_queue as q
 from services.seo_content_validation import (
     SEO_STATUS_APPROVED,
+    SEO_STATUS_REJECTED,
     content_version,
     validate_product_seo,
 )
@@ -52,7 +66,16 @@ RECOVERY_INTERVAL_SECONDS = 60.0
 
 
 class PermanentJobError(Exception):
-    """A job that can never succeed (for example the product was deleted)."""
+    """A job that can never succeed (for example the product was deleted).
+
+    ``reason`` is a short machine-readable cause (``q.PERMANENT_REASON_*``). It is
+    recorded on the job so the admin view and the logs can tell a deleted product
+    from an unusable one, without parsing the message.
+    """
+
+    def __init__(self, message: str, *, reason: Optional[str] = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class LeaseLostError(Exception):
@@ -72,6 +95,27 @@ class StaleSourceError(Exception):
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# Machine-readable outcome of one processed job, returned in the summary dict and
+# recorded on the job by the worker loop. Never derived from error text.
+OUTCOME_APPROVED = "APPROVED"
+OUTCOME_QUALITY_REJECTED = "QUALITY_REJECTED"
+OUTCOME_UP_TO_DATE = "UP_TO_DATE"
+OUTCOME_MANUAL_OVERRIDE = "MANUAL_OVERRIDE"
+OUTCOME_ALREADY_REJECTED = "ALREADY_REJECTED"
+OUTCOME_SOURCE_SOFT_DELETED = "SOURCE_SOFT_DELETED"
+
+
+def _source_is_soft_deleted(product: Dict[str, Any]) -> bool:
+    """True when the product carries an explicit soft-deletion signal.
+
+    Mirrors the product-level clause of the public visibility policy
+    (``isDeleted is not True`` and ``deletedAt is None``). It is read here only to
+    stop generating SEO for a product buyers cannot see; it never decides
+    visibility itself, which stays in the publication policy.
+    """
+    return product.get("isDeleted") is True or product.get("deletedAt") is not None
 
 
 async def _duplicate_texts(db, oid: ObjectId) -> list:
@@ -106,7 +150,10 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
     try:
         oid = ObjectId(product_id)
     except Exception as exc:  # invalid id can never succeed
-        raise PermanentJobError(f"invalid product id: {product_id!r}") from exc
+        raise PermanentJobError(
+            f"invalid product id: {product_id!r}",
+            reason=q.PERMANENT_REASON_PRODUCT_INVALID,
+        ) from exc
 
     # Taken BEFORE reading the source. Any source change that lands after this
     # instant is newer than the freshness marker, so the reconciler still sees it.
@@ -114,7 +161,24 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
 
     product = await db.products.find_one({"_id": oid})
     if product is None:
-        raise PermanentJobError("product not found")
+        raise PermanentJobError(
+            "product not found", reason=q.PERMANENT_REASON_PRODUCT_MISSING
+        )
+    if _source_is_soft_deleted(product):
+        # A soft-deleted product is invisible to buyers and has no public SEO. The
+        # job is closed WITHOUT a permanent failure and without regenerating, so a
+        # deleted product does not accumulate FAILED jobs or burn retries; the
+        # reconciler also stops selecting it (see _stale_filter).
+        logger.info(
+            "SEO refresh skipped for product %s: source soft-deleted (isDeleted=%r, deletedAt=%r)",
+            product_id, product.get("isDeleted"), product.get("deletedAt"),
+        )
+        return {
+            "productId": product_id,
+            "productSlug": product.get("slug"),
+            "regenerated": False,
+            "outcome": OUTCOME_SOURCE_SOFT_DELETED,
+        }
 
     category = None
     if product.get("categoryId") is not None:
@@ -138,7 +202,9 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
     ):
         if not product.get("name"):
             # Nothing to generate SEO from: permanent, not retried.
-            raise PermanentJobError("product has no name")
+            raise PermanentJobError(
+                "product has no name", reason=q.PERMANENT_REASON_PRODUCT_INVALID
+            )
         existing_slugs = await db.products.distinct(
             "slug", {"_id": {"$ne": oid}}
         )
@@ -149,7 +215,10 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
                 product["name"], category_name, product.get("specifications", {}),
                 product.get("description"), 0, []
             ),
-            "seoVersion": SEO_VERSION,
+            # NOTE: seoVersion is deliberately NOT written here. It means "the
+            # version whose rules produced SEO that PASSED validation", so it is
+            # decided below, after validate_product_seo has run. Generation
+            # success alone never advances it.
             "seoGeneratedAt": _utcnow().isoformat(),
             "seoSourceFingerprint": fingerprint,
         })
@@ -208,6 +277,40 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
         **validation,
     }
 
+    # Version bookkeeping (2026-12-20). Two distinct facts, never conflated:
+    #
+    #   seoVersion          the newest version whose generated SEO was APPROVED by
+    #                       the quality gate. Only this advances on approval, so a
+    #                       product can never be labelled with a version it failed.
+    #   seoAttemptedVersion the newest version we actually generated for, whether or
+    #                       not it passed. Recorded for EVERY generation so the
+    #                       reconciler can tell "never tried V_current" (enqueue)
+    #                       from "tried V_current and the text was rejected" (stop).
+    #
+    # A rejected product therefore keeps its old seoVersion, stays eligible for a
+    # retry when its source changes, and is retried automatically when a newer
+    # SEO_VERSION is released - without being re-queued on every tick in between.
+    # Recorded on EVERY run, including one that deliberately left manual SEO alone.
+    # Otherwise a manually edited product below the deployed version would look like
+    # "never attempted" on every tick and be re-enqueued forever.
+    markers["seoAttemptedVersion"] = SEO_VERSION
+    if regenerated:
+        if validation_status == SEO_STATUS_APPROVED:
+            markers["seoVersion"] = SEO_VERSION
+        else:
+            # Quality-gate rejection: not an infrastructure failure. seoVersion stays
+            # put, seoAttemptedVersion advances, so this product is not re-queued on
+            # the next tick. It returns only when its source changes or a newer SEO
+            # version is released. Logged at info level with the rule names, because
+            # that is a content/policy outcome, not an error.
+            logger.info(
+                "SEO refresh product %s: quality gate REJECTED v%s (%s); "
+                "seoVersion stays %r, seoAttemptedVersion -> %s",
+                product_id, SEO_VERSION,
+                ", ".join(str(e) for e in (validation_errors or [])) or "no rules listed",
+                product.get("seoVersion"), SEO_VERSION,
+            )
+
     async def _fence() -> None:
         if owns_lease is not None and not await owns_lease():
             raise LeaseLostError("claim lost its lease before persisting SEO")
@@ -221,13 +324,24 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
         )
         if result.matched_count == 1:
             slug = update.get("slug") or product.get("slug")
-            return {"productId": product_id, "productSlug": slug, "regenerated": True}
+            return {
+                "productId": product_id,
+                "productSlug": slug,
+                "regenerated": True,
+                "outcome": (
+                    OUTCOME_APPROVED
+                    if validation_status == SEO_STATUS_APPROVED
+                    else OUTCOME_QUALITY_REJECTED
+                ),
+            }
 
         # Nothing was written. This re-read only classifies WHY the atomic write
         # matched nothing; it never decides whether to write.
         current = await db.products.find_one({"_id": oid}, {"seoManuallyEdited": 1})
         if current is None:
-            raise PermanentJobError("product not found")
+            raise PermanentJobError(
+                "product not found", reason=q.PERMANENT_REASON_PRODUCT_MISSING
+            )
         if not current.get("seoManuallyEdited"):
             raise StaleSourceError("product source changed during SEO generation")
         # Manual protection was enabled mid-run: keep the manual SEO, no regeneration.
@@ -245,15 +359,46 @@ async def process_product_job(db, job: Dict[str, Any], owns_lease=None) -> Dict[
     if result.matched_count == 0:
         current = await db.products.find_one({"_id": oid})
         if current is None:
-            raise PermanentJobError("product not found")
+            raise PermanentJobError(
+                "product not found", reason=q.PERMANENT_REASON_PRODUCT_MISSING
+            )
         source_unchanged = all(current.get(f) == product.get(f) for f in source_guard if f != "_id")
         if current.get("seoManuallyEdited") is True and source_unchanged:
             # Only manual protection changed: keep the manual SEO, write nothing further.
-            return {"productId": product_id, "productSlug": product.get("slug"), "regenerated": False}
+            return {
+                "productId": product_id,
+                "productSlug": product.get("slug"),
+                "regenerated": False,
+                "outcome": OUTCOME_MANUAL_OVERRIDE,
+            }
         raise StaleSourceError("product source changed during SEO generation")
 
     slug = update.get("slug") or product.get("slug")
-    return {"productId": product_id, "productSlug": slug, "regenerated": regenerated}
+    if regenerated:
+        outcome = (
+            OUTCOME_APPROVED
+            if validation_status == SEO_STATUS_APPROVED
+            else OUTCOME_QUALITY_REJECTED
+        )
+    elif validation_status == SEO_STATUS_REJECTED:
+        # Not regenerated (manual SEO kept, or already current) and the stored text
+        # is REJECTED. The rejection is already recorded; nothing to retry.
+        outcome = OUTCOME_ALREADY_REJECTED
+    elif product.get("seoManuallyEdited"):
+        outcome = OUTCOME_MANUAL_OVERRIDE
+    else:
+        outcome = OUTCOME_UP_TO_DATE
+    return {
+        "productId": product_id,
+        "productSlug": slug,
+        "regenerated": regenerated,
+        "outcome": outcome,
+    }
+
+
+def _outcome_default(summary: Dict[str, Any]) -> str:
+    """Outcome for a summary that carries none (kept for compatibility)."""
+    return OUTCOME_APPROVED if summary.get("regenerated") else OUTCOME_UP_TO_DATE
 
 
 class SEORefreshWorker:
@@ -315,7 +460,10 @@ class SEORefreshWorker:
     async def _process_claimed(self, job: Dict[str, Any]) -> str:
         try:
             if job.get("entityType") != q.ENTITY_PRODUCT:
-                raise PermanentJobError(f"unsupported entity type {job.get('entityType')!r}")
+                raise PermanentJobError(
+                    f"unsupported entity type {job.get('entityType')!r}",
+                    reason=q.PERMANENT_REASON_UNSUPPORTED_ENTITY,
+                )
             async def owns_lease() -> bool:
                 return await self.queue.owns_claim(job)
 
@@ -330,15 +478,67 @@ class SEORefreshWorker:
             logger.warning("SEO refresh job %s: lease lost, result discarded", job["_id"])
             return q.STATUS_LEASE_LOST
         except PermanentJobError as exc:
-            return await self.queue.fail_permanent(job, exc)
+            # Permanent: the job can never succeed for this input. FAILED at once.
+            return await self.queue.fail_permanent(job, exc, reason=exc.reason)
+        except StaleSourceError as exc:
+            # A lost race, not a data defect: retry under the normal bounded policy.
+            logger.info("SEO refresh job %s: stale source, retrying: %s", job["_id"], exc)
+            return await self.queue.fail_retryable(job, exc)
         except Exception as exc:  # retryable: never swallow silently
             return await self.queue.fail_retryable(job, exc)
 
-        completed = await self.queue.complete(job)
+        self._log_outcome(job, summary)
+        completed = await self.queue.complete(job, extra=self._completion_extra(summary))
         if completed:
             return q.STATUS_COMPLETED
         # complete() re-arms or reports a lost claim; either way this claim did not finish.
         return q.STATUS_PENDING
+
+    @staticmethod
+    def _completion_extra(summary: Dict[str, Any]) -> Dict[str, Any]:
+        """Classified outcome persisted with the completion, in the same update.
+
+        A quality-gate rejection is recorded here (not as a failure) because the job
+        itself did its work: the SEO was generated and judged. ``failureClass`` lets
+        an operator filter "the gate rejected this text" apart from "the system
+        broke", without reading error strings. It never changes the retry policy --
+        nothing is retried by either path.
+        """
+        outcome = summary.get("outcome") or _outcome_default(summary)
+        extra: Dict[str, Any] = {"outcome": outcome}
+        if outcome == OUTCOME_QUALITY_REJECTED:
+            extra["failureClass"] = q.FAILURE_CLASS_QUALITY_GATE
+        elif outcome == OUTCOME_SOURCE_SOFT_DELETED:
+            # The job itself succeeded; the product simply has nothing public to
+            # optimise. Recorded as a reason, never as a failure class, so the admin
+            # view cannot mistake a completed job for a permanent error.
+            extra["closureReason"] = q.PERMANENT_REASON_PRODUCT_MISSING
+        return extra
+
+    @staticmethod
+    def _log_outcome(job: Dict[str, Any], summary: Dict[str, Any]) -> None:
+        """Log the classified outcome of a successful (non-raising) job.
+
+        A quality-gate rejection is not an error: the SEO text was generated and
+        judged, so this is informational. Everything else is routine bookkeeping.
+        """
+        outcome = summary.get("outcome") or _outcome_default(summary)
+        if outcome == OUTCOME_QUALITY_REJECTED:
+            logger.info(
+                "SEO refresh job %s for product %s: quality-rejected (not retried; "
+                "source change or a newer SEO version will make it eligible again)",
+                job["_id"], summary.get("productId"),
+            )
+        elif outcome == OUTCOME_SOURCE_SOFT_DELETED:
+            logger.info(
+                "SEO refresh job %s for product %s: source soft-deleted, job closed",
+                job["_id"], summary.get("productId"),
+            )
+        elif outcome in (OUTCOME_UP_TO_DATE, OUTCOME_MANUAL_OVERRIDE, OUTCOME_ALREADY_REJECTED):
+            logger.debug(
+                "SEO refresh job %s for product %s: %s, nothing written",
+                job["_id"], summary.get("productId"), outcome,
+            )
 
     async def _run(self) -> None:
         last_recovery = 0.0

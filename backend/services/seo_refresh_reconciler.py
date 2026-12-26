@@ -52,20 +52,113 @@ def category_needs_manual_review(category: Optional[Dict[str, Any]]) -> bool:
     return cat_events._version_or_none(category.get("seoVersion")) is None
 
 
+def _current_seo_version() -> int:
+    """The deployed SEO version, read from its one owner.
+
+    Imported lazily so this module can be imported before ``seo_service`` (which is
+    large) and so tests can monkeypatch the constant's owner rather than this module.
+    """
+    from services.seo_service import SEO_VERSION
+    return int(SEO_VERSION)
+
+
+def _version_number_expr(field: str) -> Dict[str, Any]:
+    """A numeric view of a version field, whatever BSON type it was stored as.
+
+    Version stamps are written by more than one code path, so a legacy document
+    may hold ``"1"`` (string), ``1`` (int32/int64) or ``1.0`` (double). Comparing
+    the raw field with ``$lt`` sorts by BSON type rank before value, so a string
+    version is never less than a numeric constant and such a product would never
+    migrate.
+
+    ``to: "double"`` accepts integers, floating-point values and numeric strings.
+    ``onError: 0`` maps an unparseable value to "never versioned" (the fail-closed
+    migration state) instead of raising and failing the whole query, and
+    ``onNull: 0`` covers an explicit null and a missing field alike. Version
+    numbers are small integers, which a double represents exactly.
+
+    Read-only expression: product documents are never rewritten to normalise a
+    version.
+    """
+    return {"$convert": {"input": "$" + field, "to": "double", "onError": 0, "onNull": 0}}
+
+
+def _version_gap_clause() -> Dict[str, Any]:
+    """Products whose applied SEO version is behind the deployed SEO_VERSION.
+
+    This is what makes a release of ``SEO_VERSION`` self-applying: raising the
+    constant immediately makes every older product a candidate, with no script and
+    no manual database update.
+
+    Two guards keep it from looping on a product the quality gate cannot pass:
+
+      * ``seoVersion`` is the newest APPROVED version, so it only lags while the
+        product genuinely has not been migrated;
+      * ``seoAttemptedVersion`` records the newest version we generated for. Once a
+        product has been attempted at the deployed version and rejected, it is no
+        longer a version candidate. It stays eligible for a refresh through the
+        ordinary stale rules (its source changed), and it becomes a candidate again
+        the moment SEO_VERSION is raised past the attempted version.
+
+    ``seoAttemptedVersion`` is compared with ``$lt`` rather than inequality so a
+    product attempted at a *higher* version (a rollback) is not re-queued forever;
+    the normal stale rules still pick it up when its source changes.
+
+    A missing, null or unparseable version field is treated as 0 ("never
+    versioned"), which is the same comparison ``SEOService.should_regenerate_seo``
+    makes.
+
+    D2 (2026-12-20): the comparison is on a NUMERIC view of the field, not the raw
+    value. ``$lt`` orders by BSON type rank first, and every string sorts below
+    every number, so a legacy document holding ``"1"`` was never ``< SEO_VERSION``
+    and was silently stranded. ``_version_number_expr`` normalises string, integer
+    and floating-point versions alike; anything unparseable (and a missing or null
+    field) becomes 0 -- the fail-closed "never versioned" state -- and ``onError``
+    keeps a malformed value from failing the whole query. A version above the
+    deployed one still fails both ``$lt`` tests, so a future version is never
+    treated as outdated.
+    """
+    current = _current_seo_version()
+    return {"$expr": {"$and": [
+        {"$lt": [_version_number_expr("seoVersion"), current]},
+        {"$lt": [_version_number_expr("seoAttemptedVersion"), current]},
+    ]}}
+
+
 def _stale_filter() -> Dict[str, Any]:
     """Products that need a refresh.
 
-    Stale when: no SEO yet, source changed after the last refresh, or SEO validation
+    Stale when: no SEO yet, source changed after the last refresh, SEO validation
     is missing / not a known terminal state (fail closed: never leave an unvalidated
-    product unvalidated because its text happens to be fresh).
+    product unvalidated because its text happens to be fresh), or the product's
+    applied SEO version is behind the deployed ``SEO_VERSION``.
+
+    Soft-deleted products are excluded (D3, 2026-12-20): they have no public page to
+    optimise, so selecting them every tick would create jobs that can only be
+    discarded. This mirrors the product-level clause of the public visibility policy
+    (``isDeleted is not True``, ``deletedAt is None``) but does NOT feed it: SEO scope
+    never decides visibility. A restored product is selected again on the next tick
+    because this filter is re-evaluated against live data.
+
+    Rejected products (D1): a product whose latest attempt was REJECTED keeps its old
+    ``seoVersion`` and is therefore still "outdated", but ``seoAttemptedVersion`` now
+    carries the attempted version, which suppresses the version-gap branch. It is
+    consequently NOT re-enqueued on every tick. It becomes eligible again only when
+    its source data changes (the freshness branch) or a newer ``SEO_VERSION`` ships
+    (the attempted version falls behind again). There is no reconciliation loop for
+    rejected content, and no unbounded retry: a rejection is a content outcome, not
+    a transient error.
     """
     return {
         "isActive": {"$ne": False},
+        "isDeleted": {"$ne": True},
+        "deletedAt": None,
         "$or": [
             {"seoFreshAt": {"$exists": False}},
             {"seoFreshAt": None},
             {"$expr": {"$gt": ["$updatedAt", "$seoFreshAt"]}},
             {"seoValidationStatus": {"$nin": ["APPROVED", "REJECTED"]}},
+            _version_gap_clause(),
         ],
     }
 

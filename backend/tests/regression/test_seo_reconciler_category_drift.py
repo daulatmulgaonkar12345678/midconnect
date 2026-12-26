@@ -94,10 +94,14 @@ def _run_reconcile_with(products, categories):
 
 
 def _approved_product(cat_id, **extra):
+    from services.seo_service import SEO_VERSION
     base = {
         "_id": ObjectId(), "name": f"p-{uuid.uuid4().hex[:6]}", "isActive": True,
         "updatedAt": T, "seoFreshAt": T, "seoValidationStatus": "APPROVED",
         "categoryId": cat_id,
+        # At the deployed SEO version, so category-version drift is the ONLY reason
+        # under test (a product below the deployed version is stale by design).
+        "seoVersion": SEO_VERSION, "seoAttemptedVersion": SEO_VERSION,
     }
     base.update(extra)
     return base

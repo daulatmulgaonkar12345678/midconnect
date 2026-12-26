@@ -128,9 +128,13 @@ def test_missing_or_unknown_validation_status_is_stale_fail_closed():
         fresh = ObjectId()
         missing = ObjectId()
         unknown = ObjectId()
+        # A product is only "fresh" when it is also at the deployed SEO version:
+        # one below it is a migration candidate by design.
+        from services.seo_service import SEO_VERSION
         await db.products.insert_many([
             {"_id": fresh, "name": "fresh", "updatedAt": T_OLD, "seoFreshAt": T_OLD + (datetime(2026, 2, 1, tzinfo=timezone.utc) - T_OLD),
-             "isActive": True, "seoValidationStatus": "APPROVED"},
+             "isActive": True, "seoValidationStatus": "APPROVED",
+             "seoVersion": SEO_VERSION, "seoAttemptedVersion": SEO_VERSION},
             {"_id": missing, "name": "nostatus", "updatedAt": T_OLD, "seoFreshAt": T_OLD + (datetime(2026, 2, 1, tzinfo=timezone.utc) - T_OLD),
              "isActive": True},
             {"_id": unknown, "name": "weird", "updatedAt": T_OLD, "seoFreshAt": T_OLD + (datetime(2026, 2, 1, tzinfo=timezone.utc) - T_OLD),

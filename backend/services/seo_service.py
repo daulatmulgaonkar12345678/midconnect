@@ -99,6 +99,31 @@ def get_template_type(slug: str, city: Optional[str] = None, intent: Optional[st
     return TEMPLATE_TYPES[h % len(TEMPLATE_TYPES)]
 
 
+def seo_version_number(value: Any) -> float:
+    """The numeric value of a stored SEO version, whatever type it was written as.
+
+    Version stamps come from more than one writer, so a legacy product may hold
+    ``"1"`` (string), ``1`` (int) or ``1.0`` (float). Python 3 refuses to order a
+    string against a number, so an unnormalised comparison raises TypeError and
+    turns a data-shape issue into a retryable-looking worker crash.
+
+    Missing, null and unparseable values return 0.0 -- "never versioned", the
+    fail-closed state, matching ``_version_number_expr`` in the reconciler
+    (``$convert ... onError 0, onNull 0``). Booleans are rejected explicitly:
+    ``True`` is an ``int`` in Python and would otherwise read as version 1.
+    """
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
 class SEOService:
     """Enterprise SEO content generator using marketplace-standard templates."""
     
@@ -1804,8 +1829,12 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         if product.get("seoManuallyEdited"):
             return False
 
-        # Version check — triggers regeneration when template/schema evolves
-        current_version = product.get("seoVersion", 0) or 0
+        # Version check — triggers regeneration when template/schema evolves.
+        # seo_version_number() normalises the stored value first: a legacy document
+        # may hold "1" (string), 1 or 1.0, and comparing a string with the numeric
+        # SEO_VERSION raises TypeError in Python 3. Mirrors the reconciler's
+        # $convert expression so queueing and this gate always agree.
+        current_version = seo_version_number(product.get("seoVersion"))
         if current_version < SEO_VERSION:
             return True
 

@@ -12,6 +12,7 @@
 //   tuning knob.
 
 import { isCategoryIndexable } from './categorySeo';
+import { isProductionBuild } from './backendUrl';
 
 // Sitemap protocol: a single sitemap file may hold at most 50,000 URLs.
 export const SITEMAP_PROTOCOL_MAX_URLS = 50000;
@@ -74,6 +75,26 @@ export type CategoryIssueKind =
   | 'not_indexable'
   | 'possible_truncation';
 
+// Which findings are a DATA DEFECT, as opposed to an EXPECTED exclusion the
+// product already defines. The distinction decides strict mode.
+//
+// `not_indexable` is the deliberate consequence of the shared indexability
+// rule: a category with no publicly visible products is left out of the
+// sitemap on purpose, and an empty category must never fail a production
+// build. A missing, invalid or duplicate slug, or a possibly truncated source,
+// is a genuine defect: the sitemap is then incomplete for a reason nobody
+// chose, which is exactly what strict mode exists to stop.
+//
+// 2026-12-23 correction: strict mode used to throw on `not_indexable` too, so
+// enabling it would have failed production builds whenever any category
+// legitimately had no products. That is why it could not be switched on.
+export const CATEGORY_DEFECT_KINDS = [
+  'missing_slug',
+  'invalid_slug',
+  'duplicate_slug',
+  'possible_truncation',
+] as const satisfies readonly CategoryIssueKind[];
+
 export interface CategoryIssue {
   kind: CategoryIssueKind;
   id: string | null;
@@ -87,7 +108,19 @@ export interface CategoryCompletenessReport {
   excludedInactive: number;
   included: number;
   issues: CategoryIssue[];
+  /** Every finding that is a genuine data defect (see CATEGORY_DEFECT_KINDS). */
+  defects: CategoryIssue[];
+  /**
+   * True when no DEFECT was found. Deliberate `not_indexable` exclusions do not
+   * make the report incomplete: they follow from the shared indexability rule,
+   * not from a data problem.
+   */
   complete: boolean;
+}
+
+/** True when a finding is a genuine data defect rather than an expected exclusion. */
+export function isCategoryDefect(issue: CategoryIssue): boolean {
+  return (CATEGORY_DEFECT_KINDS as readonly string[]).includes(issue.kind);
 }
 
 export interface CategorySitemapRecord {
@@ -181,19 +214,44 @@ export function buildCategorySitemapRecords(
       excludedInactive,
       included: records.length,
       issues,
-      complete: issues.length === 0,
+      defects: issues.filter(isCategoryDefect),
+      complete: !issues.some(isCategoryDefect),
     },
   };
 }
 
 export function formatCategoryCompletenessReport(report: CategoryCompletenessReport): string {
+  const intentional = report.issues.length - report.defects.length;
   const lines = [
-    `[sitemap] category completeness: ${report.included} included, ${report.excludedInactive} inactive excluded, ${report.issues.length} issue(s) of ${report.total} category row(s)`,
+    `[sitemap] category completeness: ${report.included} included, ${report.excludedInactive} inactive excluded, ` +
+      `${report.defects.length} defect(s), ${intentional} expected exclusion(s), of ${report.total} category row(s)`,
   ];
   for (const issue of report.issues) {
-    lines.push(`  - ${issue.kind}: id=${issue.id ?? '?'} name=${JSON.stringify(issue.name)} slug=${JSON.stringify(issue.slug)} (${issue.detail})`);
+    const tag = isCategoryDefect(issue) ? 'DEFECT' : 'expected';
+    lines.push(`  - [${tag}] ${issue.kind}: id=${issue.id ?? '?'} name=${JSON.stringify(issue.name)} slug=${JSON.stringify(issue.slug)} (${issue.detail})`);
   }
   return lines.join('\n');
+}
+
+/**
+ * Whether category completeness should fail the route/build.
+ *
+ * `SITEMAP_STRICT_CATEGORY_SLUGS` wins when set:
+ *   'true'  -> strict
+ *   'false' -> not strict (explicit opt-out, e.g. a preview deployment)
+ * Unset -> strict in a Production build, lenient elsewhere.
+ *
+ * Why production defaults to strict: the December 2026 incident was a category
+ * source the sitemap could not address at all. The route answered HTTP 200 with
+ * zero category URLs and nothing failed, so the defect surfaced only in a build
+ * log. A genuine defect must now stop the build instead. Expected exclusions
+ * (`not_indexable`) never trip it.
+ */
+export function resolveCategoryStrictMode(env: Record<string, string | undefined>): boolean {
+  const flag = (env.SITEMAP_STRICT_CATEGORY_SLUGS || '').trim().toLowerCase();
+  if (flag === 'true') return true;
+  if (flag === 'false') return false;
+  return isProductionBuild(env);
 }
 
 // Thrown in strict mode when completeness cannot be guaranteed.

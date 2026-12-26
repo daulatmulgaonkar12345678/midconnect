@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(_BACKEND, "tests"))
 from phase1_db_guard import validate_test_target  # noqa: E402
 from services import seo_refresh_queue as q  # noqa: E402
 from services import seo_refresh_reconciler as rec  # noqa: E402
+from services.seo_service import SEO_VERSION  # noqa: E402
 
 URL = os.getenv("PHASE1_TEST_MONGO_URL")
 DB_NAME = os.getenv("PHASE1_TEST_DB_NAME")
@@ -56,8 +57,11 @@ async def _with_db(fn):
             {"_id": stale_id, "name": f"stale-{tag}", "isActive": True, "updatedAt": T_NEW, "seoFreshAt": T_OLD},
             # Fresh: refreshed after the last source change.
             # Validated by the SEO worker (APPROVED); without a status it is stale (fail closed).
+            # seoVersion/seoAttemptedVersion are the deployed SEO version, because a product
+            # below it is a migration candidate by design (not a "fresh" product any more).
             {"_id": fresh_id, "name": f"fresh-{tag}", "isActive": True, "updatedAt": T_OLD, "seoFreshAt": T_NEW,
-             "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "categoryId": fresh_cat_id, "seoCategoryVersion": 1},
+             "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1", "categoryId": fresh_cat_id, "seoCategoryVersion": 1,
+             "seoVersion": SEO_VERSION, "seoAttemptedVersion": SEO_VERSION},
             # Never refreshed.
             {"_id": unfreshed_id, "name": f"never-{tag}", "isActive": True, "updatedAt": T_OLD},
         ])

@@ -190,6 +190,10 @@ def seller_view(
         "lastProcessedAt": _iso(product.get("seoFreshAt")),
         "needsRegeneration": state in (STATE_STALE, STATE_FAILED) or product.get("seoValidationStatus") is None,
         "lastFailureMessage": (job or {}).get("lastError") if state == STATE_FAILED else None,
+        # Seller-facing: WHY it failed, without the raw error text. "quality_rejected"
+        # means the generated text did not meet the SEO gate, which is not a system
+        # fault; "transient" may clear itself on retry; "permanent" needs a data fix.
+        "lastFailureClass": (job or {}).get("failureClass") if state == STATE_FAILED else None,
         "publication": {
             "eligible": eligible,
             "explanation": explanation,
@@ -228,6 +232,15 @@ def admin_view(
             "nextAttemptAt": _iso(job.get("nextAttemptAt")),
             "lastProcessedAt": _iso(job.get("completedAt")),
             "lastError": job.get("lastError"),
+            # D3 classification (report only, never a publication signal):
+            # "permanent" | "transient" | "quality_rejected", absent while the job
+            # has never failed. failureReason separates a deleted product from an
+            # unusable one; retryExhausted marks a transient fault that used up
+            # maxAttempts.
+            "failureClass": job.get("failureClass"),
+            "failureReason": job.get("failureReason"),
+            "retryExhausted": job.get("retryExhausted"),
+            "failedAt": _iso(job.get("failedAt")),
             "sourceVersion": job.get("sourceVersion"),
             "completedSourceVersion": job.get("completedSourceVersion"),
         },

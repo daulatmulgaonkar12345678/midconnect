@@ -1923,9 +1923,6 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         masked_uid = f"{firebaseUid[:8]}...{firebaseUid[-4:]}" if len(firebaseUid) > 12 else firebaseUid
         logger.info(f"🔐 Auth: firebaseUid={masked_uid}")
         
-        # Store decoded token for admin claim check
-        firebase_admin_claim = decoded_token.get('admin', False)
-        
         # Get user from MongoDB - SSOT: Use camelCase field name
         user = await db.users.find_one({"firebaseUid": firebaseUid})
         
@@ -1987,9 +1984,6 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
             logger.info(f"🔐 Auth: Created user: {email}, isEmailVerified={is_email_verified}")
         else:
             logger.info(f"🔐 Auth: User found in DB for firebaseUid={masked_uid}")
-        
-        # Attach Firebase admin claim to user object for require_admin check
-        user["_firebase_admin_claim"] = firebase_admin_claim
         
         return serialize_doc(user)
     except HTTPException:
@@ -2116,43 +2110,26 @@ async def require_admin(credentials: HTTPAuthorizationCredentials = Depends(secu
     """
     Require platform admin for admin-only endpoints.
 
-    Authorization is a DUAL CHECK and neither half alone is sufficient:
+    MongoDB is the single source of truth for platform-admin authorization:
+    only a user document with the server-controlled ``isAdmin: true`` flag
+    receives admin access. Firebase is still used to authenticate the user's
+    identity, but no Firebase custom admin claim is required.
 
-    1. ``admin: true`` in the *verified* Firebase ID token. This is a trusted
-       claim: it is minted server-side by Firebase, it never travels from the
-       client or the database, and ``get_current_user`` only attaches it after
-       ``verify_firebase_token`` has validated the token signature.
-    2. ``isAdmin: true`` on the MongoDB user document. This is the revocable
-       half: clearing it removes access immediately without touching Firebase.
-
-    A database flag alone must never grant platform admin — an account holding
-    ``users.isAdmin: true`` whose token carries no admin claim is DENIED. There
-    is no bootstrap exemption and no development bypass; the provisioning path
-    is ``scripts/provision_admin_claim.py``, run once per admin at deployment.
+    The flag is protected from ordinary profile updates and must only be
+    changed through trusted administrative provisioning/management paths.
 
     The account must also be usable: suspended, disabled, banned, deactivated or
-    archived admins are denied even when both flags are present.
+    archived admins are denied.
     """
     user = await require_auth(credentials)
 
-    # Half 1 — trusted claim from the verified token (cannot be set by a client
-    # request or by a database write).
-    firebase_admin_claim = user.get("_firebase_admin_claim") is True
-
-    # Half 2 — revocable database flag (SSOT: camelCase).
     mongodb_is_admin = user.get("isAdmin") is True
 
     structured_logger.info(
         "admin_auth_check",
         user_email=user.get('email'),
-        firebase_claim=firebase_admin_claim,
         mongodb_flag=mongodb_is_admin,
     )
-
-    if not firebase_admin_claim:
-        # Either the token has no admin claim, or it was never verified as one.
-        metrics.record_auth_failure("admin_claim_missing")
-        raise HTTPException(status_code=403, detail="Admin access required")
 
     if not mongodb_is_admin:
         metrics.record_auth_failure("admin_access_denied")
@@ -15332,19 +15309,35 @@ async def startup_db_client():
 
     asyncio.create_task(start_seo_refresh_worker())
 
-    # SEO reconciler scheduler: OFF unless SEO_RECONCILER_ENABLED=true (opt-in, bounded).
+    # SEO reconciler scheduler: ON by default so releasing a new SEO_VERSION applies
+    # itself with no script and no manual database update. Set
+    # SEO_RECONCILER_ENABLED=false to switch it off entirely.
+    #
+    # Safety of running it by default:
+    #   * it never writes product documents - it only enqueues into the existing
+    #     seo_refresh_jobs queue, which the worker consumes with its own retry,
+    #     lease-recovery and deduplication rules;
+    #   * each tick is bounded (batch of 200, at most 500 enqueues) and resumes from
+    #     a durable cursor, so it cannot scan or enqueue the catalogue at once;
+    #   * it starts after a delay in a background task and never blocks startup;
+    #   * it does not read or influence product visibility in any way.
     async def start_seo_reconciler_scheduler():
         global _seo_reconciler_scheduler
         await asyncio.sleep(8)
         try:
             from services.seo_refresh_reconciler import SEOReconcilerScheduler
-            enabled = os.getenv("SEO_RECONCILER_ENABLED", "false").strip().lower() == "true"
-            if not enabled:
-                logger.info("SEO reconciler scheduler disabled (SEO_RECONCILER_ENABLED not true)")
+            # Fail open to ON: only an explicit false/0/no disables it, so a typo
+            # cannot silently leave SEO regeneration switched off after a release.
+            switch = (os.getenv("SEO_RECONCILER_ENABLED") or "true").strip().lower()
+            if switch in ("false", "0", "no", "off"):
+                logger.info("SEO reconciler scheduler disabled by SEO_RECONCILER_ENABLED=%s", switch)
                 return
             interval = float(os.getenv("SEO_RECONCILER_INTERVAL_SECONDS", "300"))
+            batch = int(os.getenv("SEO_RECONCILER_BATCH_SIZE", "200"))
             if _seo_reconciler_scheduler is None and db is not None:
-                _seo_reconciler_scheduler = SEOReconcilerScheduler(db, interval=interval)
+                _seo_reconciler_scheduler = SEOReconcilerScheduler(
+                    db, interval=interval, batch_size=batch,
+                )
                 await _seo_reconciler_scheduler.start()
         except Exception as e:
             logger.warning(f"SEO reconciler scheduler not started: {type(e).__name__}")

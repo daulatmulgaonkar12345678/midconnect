@@ -71,6 +71,31 @@ OPEN_STATUSES = (STATUS_PENDING, STATUS_RETRY, STATUS_PROCESSING)
 # owns the job (lease expired and recovered, or taken over). Never a success.
 STATUS_LEASE_LOST = "LEASE_LOST"
 
+# Failure classification (D3, 2026-12-20). The job STATUS already says whether a
+# failure is retried (RETRY vs FAILED); ``failureClass`` says WHY, so an operator
+# can tell a permanent data defect from a transient infrastructure fault without
+# parsing free-text error messages. Informational only: it never drives the retry
+# decision, which stays entirely in fail_retryable / fail_permanent.
+#
+#   permanent  The job can never succeed for this input (product deleted, no name,
+#              malformed id). FAILED immediately, never retried.
+#   transient  Database/network/unknown fault or a lost race (stale source). RETRY
+#              with the documented bounded backoff, FAILED once maxAttempts is hit.
+#   quality    Generation ran and the quality gate REJECTED the text. Not an
+#              infrastructure failure and not retried: the product keeps its old
+#              seoVersion and its recorded seoAttemptedVersion, and becomes eligible
+#              again only when its source changes or a newer SEO version ships.
+FAILURE_CLASS_PERMANENT = "permanent"
+FAILURE_CLASS_TRANSIENT = "transient"
+FAILURE_CLASS_QUALITY_GATE = "quality_rejected"
+FAILURE_CLASSES = (FAILURE_CLASS_PERMANENT, FAILURE_CLASS_TRANSIENT, FAILURE_CLASS_QUALITY_GATE)
+
+# Why a permanent job cannot succeed, recorded alongside failureClass so the admin
+# view can distinguish "the product was deleted" from "the product is unusable".
+PERMANENT_REASON_PRODUCT_MISSING = "product_missing"
+PERMANENT_REASON_PRODUCT_INVALID = "product_invalid"
+PERMANENT_REASON_UNSUPPORTED_ENTITY = "unsupported_entity"
+
 ENTITY_PRODUCT = "product"
 
 # Retry policy (documented): delay = min(BASE * 2 ** (attempt - 1), CAP)
@@ -359,12 +384,22 @@ class SEORefreshQueue:
         return recovered
 
     # ------------------------------------------------------- outcomes
-    async def complete(self, job: Dict[str, Any]) -> bool:
+    async def complete(
+        self,
+        job: Dict[str, Any],
+        *,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """
         Mark a claimed job COMPLETED, unless newer source changes arrived.
 
         Returns True if completed. If the source version moved on since the claim,
         the job is re-armed to PENDING and False is returned.
+
+        ``extra`` is merged into the SAME conditional update, so a classified
+        outcome (``outcome``, ``failureClass=quality_rejected``) can never be
+        written onto a job this claim does not own, and can never appear without
+        the completion it describes. It never affects the retry policy.
         """
         now = utcnow()
         claimed_version = job.get("sourceVersion", 1)
@@ -385,6 +420,7 @@ class SEORefreshQueue:
                     "leaseToken": None,
                     "lastError": None,
                     "updatedAt": now,
+                    **(extra or {}),
                 }
             },
             return_document=ReturnDocument.AFTER,
@@ -421,7 +457,15 @@ class SEORefreshQueue:
         error = sanitize_error(exc)
 
         if attempt >= max_attempts:
-            return await self._fail_terminal(job, error, now)
+            logger.warning(
+                "SEO refresh job %s: transient failure exhausted %s/%s attempts (%s)",
+                job["_id"], attempt, max_attempts, error,
+            )
+            return await self._fail_terminal(
+                job, error, now,
+                failure_class=FAILURE_CLASS_TRANSIENT,
+                extra={"retryExhausted": True},
+            )
 
         next_at = now + timedelta(seconds=retry_delay_seconds(attempt))
         result = await self.collection.update_one(
@@ -433,6 +477,8 @@ class SEORefreshQueue:
                     "lockedBy": None,
                     "leaseToken": None,
                     "lastError": error,
+                    "failureClass": FAILURE_CLASS_TRANSIENT,
+                    "retryExhausted": False,
                     "nextAttemptAt": next_at,
                     "updatedAt": now,
                 }
@@ -441,15 +487,50 @@ class SEORefreshQueue:
         if result.modified_count != 1:
             logger.warning("SEO refresh job %s: retry rejected, claim no longer owns job", job["_id"])
             return STATUS_LEASE_LOST
-        logger.warning("SEO refresh job %s retry scheduled: %s", job["_id"], error)
+        logger.warning(
+            "SEO refresh job %s: transient failure, retry %s/%s scheduled for %s (%s)",
+            job["_id"], attempt + 1, max_attempts, next_at.isoformat(), error,
+        )
         return STATUS_RETRY
 
-    async def fail_permanent(self, job: Dict[str, Any], exc: BaseException) -> str:
-        """Record a non-retryable failure (e.g. source entity deleted)."""
-        now = utcnow()
-        return await self._fail_terminal(job, sanitize_error(exc), now)
+    async def fail_permanent(
+        self,
+        job: Dict[str, Any],
+        exc: BaseException,
+        *,
+        reason: Optional[str] = None,
+    ) -> str:
+        """Record a non-retryable failure (e.g. source entity deleted).
 
-    async def _fail_terminal(self, job: Dict[str, Any], error: str, now: datetime) -> str:
+        ``reason`` is a short machine-readable cause (``PERMANENT_REASON_*``) so the
+        admin view and the logs can separate "product missing" from "product
+        unusable" without reading the error text. It never changes the retry policy:
+        a permanent failure is FAILED immediately and is never retried.
+        """
+        now = utcnow()
+        extra: Dict[str, Any] = {}
+        if reason is not None:
+            extra["failureReason"] = reason
+        logger.error(
+            "SEO refresh job %s (%s %s): permanent failure [%s]: %s",
+            job["_id"], job.get("entityType"), job.get("entityId"),
+            reason or "unclassified", sanitize_error(exc),
+        )
+        return await self._fail_terminal(
+            job, sanitize_error(exc), now,
+            failure_class=FAILURE_CLASS_PERMANENT,
+            extra=extra,
+        )
+
+    async def _fail_terminal(
+        self,
+        job: Dict[str, Any],
+        error: str,
+        now: datetime,
+        *,
+        failure_class: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> str:
         result = await self.collection.update_one(
             self._owner_filter(job),
             {
@@ -459,14 +540,20 @@ class SEORefreshQueue:
                     "lockedBy": None,
                     "leaseToken": None,
                     "lastError": error,
+                    "failureClass": failure_class,
+                    "failedAt": now,
+                    "nextAttemptAt": None,
                     "updatedAt": now,
+                    **(extra or {}),
                 }
             },
         )
         if result.modified_count != 1:
             logger.warning("SEO refresh job %s: failure rejected, claim no longer owns job", job["_id"])
             return STATUS_LEASE_LOST
-        logger.error("SEO refresh job %s permanently failed: %s", job["_id"], error)
+        logger.error(
+            "SEO refresh job %s terminally failed [%s]: %s", job["_id"], failure_class, error
+        )
         return STATUS_FAILED
 
     # -------------------------------------------------------- diagnostics

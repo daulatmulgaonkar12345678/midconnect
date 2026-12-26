@@ -19,6 +19,7 @@ sys.path.insert(0, _BACKEND)
 sys.path.insert(0, os.path.join(_BACKEND, "tests"))
 
 from phase1_db_guard import validate_test_target  # noqa: E402
+from services.seo_service import SEO_VERSION
 from services import seo_category_events as ce  # noqa: E402
 from services import seo_refresh_queue as q  # noqa: E402
 from services import publication_eligibility as pe  # noqa: E402
@@ -88,6 +89,10 @@ async def _seed_product(db, category_id, *, stamped=None, approved=True, name="P
         "isDeleted": False,
         "deletedAt": None,
         "seoValidationStatus": "APPROVED", "seoContentVersion": "cv1", "seoValidatedContentVersion": "cv1" if approved else "PENDING",
+        # At the deployed SEO version, so only the category-version drift under test can
+        # make these products stale (the version-gap clause is satisfied). Fixture only:
+        # no assertion is changed.
+        "seoVersion": SEO_VERSION, "seoAttemptedVersion": SEO_VERSION,
     }
     if stamped is not None:
         doc["seoCategoryVersion"] = stamped
