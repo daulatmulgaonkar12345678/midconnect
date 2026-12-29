@@ -110,7 +110,20 @@ def test_publishable_listing_wins_over_failing_listings():
         await db.products.insert_one({"_id": pid, "name": "Y", "isActive": True,
                                       "seoValidationStatus": "APPROVED", "updatedAt": now})
         await db.users.insert_many([
-            {"_id": good, "gst": {"status": "verified", "verified": True}, "sellerStatus": "active"},
+            {
+                "_id": good,
+                "roles": ["seller"],
+                "gst": {
+                    "number": "27AAAAA0000A1Z5",
+                    "status": "verified",
+                    "verified": True,
+                },
+                "status": "active",
+                "accountStatus": "active",
+                "isActive": True,
+                "deletedAt": None,
+                "sellerStatus": "active",
+            },
             {"_id": bad, "gst": {"status": "pending", "verified": False}},
         ])
         await db.sellerListings.insert_many([
