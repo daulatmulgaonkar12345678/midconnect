@@ -245,3 +245,94 @@ def test_category_indexability_does_not_change_which_products_are_visible():
         assert len(items) == 1, items
 
     asyncio.run(_with_app(seed, check))
+
+
+# ------------------------------------------- /categories/all: same guarantees
+def test_all_categories_route_derives_a_slug_and_preserves_a_persisted_one():
+
+    """``/api/categories/all`` feeds the category pickers, not the sitemap, but a
+    call site that builds a link from the row it was handed must still get a
+    canonical slug. The route therefore applies the same read-time derivation as
+    ``/api/categories``: a persisted value wins, a missing/invalid one is derived,
+    and nothing is written back.
+
+    Unlike ``/api/categories`` this route is NOT product-derived, so it also
+    returns categories with no products and carries no count fields.
+    """
+
+    async def seed(db):
+        # All four slug states the derivation has to handle.
+        return [
+            await _seeded_category(db, "No Slug Category"),
+            await _seeded_category(db, "Null Slug Category", None),
+            await _seeded_category(db, "Invalid Slug Category", "Not A Slug"),
+            await _seeded_category(db, "Kept Slug Category", "kept-slug"),
+        ]
+
+    async def check(client, db, ctx):
+        resp = await client.get("/api/categories/all")
+        assert resp.status_code == 200, resp.text
+        rows = resp.json()
+        assert len(rows) == 4, rows
+
+        import re
+        for row in rows:
+            assert isinstance(row.get('slug'), str) and row['slug'], row
+            assert re.match(CATEGORY_SLUG_RE, row['slug']), row['slug']
+
+        by_name = {r["name"]: r for r in rows}
+        # Derived from the name when nothing usable is persisted.
+        assert by_name["No Slug Category"]["slug"] == "no-slug-category"
+        assert by_name["Null Slug Category"]["slug"] == "null-slug-category"
+        assert by_name["Invalid Slug Category"]["slug"] == "invalid-slug-category"
+        # A valid persisted slug is never replaced.
+        assert by_name["Kept Slug Category"]["slug"] == "kept-slug"
+
+        # Read-only: the derivation must not be persisted.
+        stored = {c["_id"]: c async for c in db.categories.find({})}
+        for cid in ctx:
+            assert stored[cid].get("slug") in (None, "Not A Slug", "kept-slug"), stored[cid]
+
+    asyncio.run(_with_app(seed, check))
+
+
+def test_all_three_category_routes_agree_on_one_slug_per_category():
+
+    """The three category routes must never publish two different addresses for
+    the same category. ``/categories/all`` and ``/categories/public`` cover
+    different row sets (all vs product-backed), so the check is per shared row.
+    """
+
+    async def seed(db):
+        return await _seed_catalog(db, [
+            ("Electrical Equipment & Supplies", None),
+            ("Cleaning products", None),
+            ("Pumps", "pumps-persisted"),
+        ])
+
+    async def check(client, db, ctx):
+        listed = (await client.get("/api/categories")).json()
+        every = (await client.get("/api/categories/all")).json()
+        public = (await client.get("/api/categories/public")).json()
+
+        def by_name(rows):
+            return {r["name"]: r["slug"] for r in rows}
+
+        listed_slugs, every_slugs, public_slugs = (
+            by_name(listed), by_name(every), by_name(public),
+        )
+
+        assert set(listed_slugs) == set(public_slugs), (listed_slugs, public_slugs)
+        assert listed_slugs == public_slugs
+        # Every product-backed row is also present in the all-rows route, so the
+        # address must be identical there too.
+        for name, slug in listed_slugs.items():
+            assert every_slugs[name] == slug, (name, slug, every_slugs.get(name))
+
+        assert listed_slugs == {
+            "Electrical Equipment & Supplies": "electrical-equipment-supplies",
+            "Cleaning products": "cleaning-products",
+            "Pumps": "pumps-persisted",
+        }
+
+    asyncio.run(_with_app(seed, check))

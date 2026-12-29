@@ -268,6 +268,152 @@ def test_seo_version_number_accepts_every_stored_shape():
     assert f(True) == 0.0, "a bool must not read as version 1"
 
 
+def test_seo_version_number_rejects_every_unusable_shape():
+    """D4: NaN, infinities, negatives, bools and unsupported types all read as 0.0.
+
+    Each case is a value that previously slipped through as itself (NaN, inf,
+    -3, True) or was already handled. 0.0 is the fail-closed "never versioned"
+    state, so the product is migrated rather than stranded.
+    """
+    from services.seo_service import seo_version_number as f
+
+    # Non-finite strings. float() parses these to NaN/Inf; the gate must not.
+    assert f("nan") == 0.0
+    assert f("NaN") == 0.0
+    assert f("NAN") == 0.0
+    assert f("inf") == 0.0
+    assert f("Inf") == 0.0
+    assert f("infinity") == 0.0
+    assert f("-inf") == 0.0
+    assert f("-Infinity") == 0.0
+    assert f("1e999") == 0.0, "a float that overflows to inf is not a version"
+
+    # Non-finite floats.
+    assert f(float("nan")) == 0.0
+    assert f(float("inf")) == 0.0
+    assert f(float("-inf")) == 0.0
+
+    # Negative versions are nonsense, not merely old.
+    assert f(-3) == 0.0
+    assert f(-0.5) == 0.0
+    assert f("-3") == 0.0
+
+    # Booleans are ints in Python; they must never read as version 1 / 0.
+    assert f(True) == 0.0
+    assert f(False) == 0.0
+
+    # Missing, null, malformed, unsupported.
+    assert f(None) == 0.0
+    assert f("") == 0.0
+    assert f("   ") == 0.0
+    assert f("abc") == 0.0
+    assert f("8 versions") == 0.0
+    assert f("v8") == 0.0
+    assert f([]) == 0.0
+    assert f({}) == 0.0
+    assert f(()) == 0.0
+    assert f(object()) == 0.0
+
+    # Valid shapes still convert.
+    assert f(0) == 0.0
+    assert f(1) == 1.0
+    assert f(8) == 8.0
+    assert f(8.0) == 8.0
+    assert f(2.5) == 2.5
+    assert f("1") == 1.0
+    assert f(" 8 ") == 8.0
+    assert f("8.0") == 8.0
+    assert f("1e1") == 10.0
+    assert f("+4") == 4.0
+    assert f(".5") == 0.5
+
+
+def test_seo_version_number_rejects_strings_python_accepts_but_bson_does_not():
+    """Python's float() is looser than MongoDB's $convert; the gate must agree.
+
+    ``float("1_0")`` is 10.0 in Python and an error in BSON, so an unguarded
+    conversion would let the worker and the reconciler disagree about the same
+    document. ASCII-only digits and no underscores closes the gap.
+    """
+    from services.seo_service import seo_version_number as f
+
+    assert f("1_0") == 0.0
+    assert f("\u06f1\u06f0") == 0.0, "non-ASCII digits are not a BSON number"
+    assert f("1,5") == 0.0
+
+
+def test_python_and_mongodb_agree_on_every_version_shape():
+    """The Python gate and the reconciler's aggregation must read a value identically.
+
+    This is the parity the review asked for: the SAME value table is written to a
+    product and read back through the real ``_version_number_expr`` projection, then
+    compared with the real ``seo_version_number``. A drift means a product the worker
+    believes is current while the reconciler re-queues it forever, or the reverse.
+    """
+    from services.seo_service import seo_version_number
+    from services.seo_refresh_reconciler import _version_number_expr
+
+    values = [
+        None, "nan", "NaN", "inf", "Infinity", "-inf", "-Infinity", "1", " 1 ", "1 ",
+        "1.5", "-3", "-0.5", "", "   ", "abc", "abc  ", "1_0", "1e3", "1e309", "+1",
+        ".5", "5.", "0", "00", "\t1\n", "1,5", "\u06f1", True, False,
+        0, 1, 1.5, -3, 8, 9, float("nan"), float("inf"), float("-inf"),
+        [1], {"a": 1}, "8.0",
+    ]
+    doc_id = ObjectId()
+
+    async def scenario(db):
+        await db.products.insert_one({"_id": doc_id, "name": "parity"})
+        rows = []
+        for value in values:
+            await db.products.update_one({"_id": doc_id}, {"$set": {"seoVersion": value}})
+            doc = await db.products.find_one(
+                {"_id": doc_id}, {"n": _version_number_expr("seoVersion")}
+            )
+            rows.append((value, doc["n"], seo_version_number(value)))
+        return rows
+
+    rows = _run(_with_db(scenario))
+    mismatched = [
+        (v, mongo_value, python_value)
+        for v, mongo_value, python_value in rows
+        if mongo_value != python_value
+    ]
+    assert not mismatched, "Python and MongoDB disagree on: %r" % (mismatched,)
+
+
+def test_non_finite_and_boolean_versions_are_migrated_not_stranded():
+    """A NaN, infinite or boolean stamp must be re-queued instead of disappearing.
+
+    Before D4 a bare ``$convert`` turned ``"nan"``/``"inf"`` into NaN/Infinity,
+    which compare False against everything, so ``$lt`` was never true and the
+    product was never migrated. ``true`` became 1.0, indistinguishable from a real
+    version-1 stamp. Each of these must now count as unversioned at SEO_VERSION 1.
+    """
+    import services.seo_service as seo_service
+
+    async def scenario(db, value):
+        from services import seo_refresh_reconciler as rec
+        cat = await _category(db)
+        await db.products.insert_one({
+            "_id": ObjectId(), "name": "Odd Version", "isActive": True,
+            "categoryId": cat, "seoVersion": value, "seoAttemptedVersion": value,
+            "seoValidationStatus": "APPROVED", "seoFreshAt": T,
+        })
+        return await rec.reconcile(db, apply=False)
+
+    original = seo_service.SEO_VERSION
+    try:
+        # Deploy SEO_VERSION 1: only the VERSION FIELD can make this product stale,
+        # so a wrong reading of the field is visible as stale == 0.
+        seo_service.SEO_VERSION = 1
+        for value in ("nan", "inf", "-inf", float("nan"), float("inf"), float("-inf"), True):
+            report = _run(_with_db(lambda db, v=value: scenario(db, v)))
+            assert report["stale"] == 1, "%r must count as unversioned" % (value,)
+    finally:
+        seo_service.SEO_VERSION = original
+
+
 def test_should_regenerate_seo_never_raises_on_a_string_version(deployed_version):
     """D2 BEFORE: ``"1" < 8`` raised TypeError inside the worker."""
     deployed_version(8)
@@ -511,6 +657,11 @@ def test_soft_deleted_product_is_closed_without_creating_jobs(deployed_version):
     assert report["enqueued"] == 0
     assert outcome == q.STATUS_COMPLETED
     assert job["outcome"] == "SOURCE_SOFT_DELETED"
+    # The closure is classified as a soft delete, NOT as a missing product: the
+    # document still exists, and conflating the two would mislabel a successful job.
+    assert job["closureReason"] == q.CLOSURE_REASON_SOURCE_SOFT_DELETED
+    assert job["closureReason"] != q.PERMANENT_REASON_PRODUCT_MISSING
+    assert "failureClass" not in job, "a completed job must not carry a failure class"
 
 
 def test_admin_view_exposes_the_failure_class():

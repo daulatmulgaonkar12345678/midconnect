@@ -29,6 +29,7 @@
     "../../src/app/tools/steel-weight-calculator/page.tsx",
     "../../src/lib/siteUrl.ts",
     "../../src/lib/sitemapUrls.ts",
+    "../../src/lib/backendUrl.ts",
     "../../src/lib/categorySeo.ts",
     "../../src/lib/cacheTags.ts"
   ],

@@ -215,21 +215,26 @@ test('final review 1: case-variant slug redirects to the lowercase canonical slu
 
 // ---------------- sitemap: persisted canonical slugs only (correction 7) ----------------
 
+// 2026-12-23: the slug filtering this test used to pin inline in sitemap.ts was
+// moved into buildCategorySitemapRecords() so the sitemap and the category page
+// share ONE indexability rule (see sitemap-category-indexability-parity.test.mjs,
+// which executes the real builder). The INTENT of correction 7 is unchanged and
+// is still pinned here: the sitemap emits only a canonical slug the backend
+// supplies, never one it invents, and it never silently drops a category. The
+// assertions below follow the code to where that decision now lives instead of
+// pinning a regex over an implementation detail that no longer exists.
 test('correction 7: sitemap emits persisted canonical slugs only (no name fallback)', () => {
   const sitemap = read('app/sitemap.ts');
-  assert.match(sitemap, /categoriesWithSlugs = categories\.filter/, 'categories are filtered to slug-bearing docs');
-  assert.match(
-    sitemap,
-    /typeof category\.slug === 'string' && category\.slug\.length > 0/,
-    'only non-empty persisted slugs are emitted'
-  );
+  assert.match(sitemap, /buildCategorySitemapRecords\(categories\)/, 'the shared builder decides which categories are emitted');
   assert.doesNotMatch(sitemap, /slugify/, 'no independent slug generation may remain in the sitemap');
-  assert.match(sitemap, /categories\/\$\{category\.slug\}/, 'URLs are built only from the persisted slug');
-  assert.match(
+  assert.match(sitemap, /categories\/\$\{category\.slug\}/, 'URLs are built only from the backend-supplied slug');
+  assert.doesNotMatch(
     sitemap,
-    /have no persisted slug and were omitted/,
-    'categories without a persisted slug are omitted and reported'
+    /categories\/\$\{[^}]*\.(_id|id)\}/,
+    'a category URL is never built from a database id'
   );
+  assert.match(sitemap, /formatCategoryCompletenessReport/, 'categories that cannot be addressed are reported');
+  assert.match(sitemap, /CategoryCompletenessError/, 'a genuine category defect can fail the route');
 });
 
 test('correction 7: V20 persists the slugs the sitemap relies on (no sitemap-side generation)', () => {

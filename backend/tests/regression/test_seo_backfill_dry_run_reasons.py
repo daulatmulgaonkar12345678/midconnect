@@ -32,7 +32,23 @@ pytestmark = pytest.mark.skipif(
     reason="PHASE1_TEST_MONGO_URL / PHASE1_TEST_DB_NAME not set (disposable DB required)",
 )
 
-GOOD_GST = {"verified": True, "status": "verified"}
+GOOD_GST = {
+    "number": "27ABCDE1234F1Z5",
+    "verified": True,
+    "status": "verified",
+}
+
+# The public seller-visibility conditions that do not vary between these fixtures
+# (services/publication_eligibility.seller_visibility_gates).
+GOOD_SELLER_FIELDS = {
+    "roles": ["seller"],
+    "status": "active",
+    "accountStatus": "active",
+    "isActive": True,
+    "deletedAt": None,
+    "isBanned": False,
+    "isSuspended": False,
+}
 
 
 def _seed_and_report(build, *, forbid_mutation=True):
@@ -88,17 +104,22 @@ def _listing(product, seller, **kw):
 
 
 def test_reasons_sum_to_total_and_are_per_product():
-    good_seller = {"_id": ObjectId(), "sellerStatus": "active", "gst": GOOD_GST}
+    good_seller = {**GOOD_SELLER_FIELDS, "_id": ObjectId(), "sellerStatus": "active", "gst": GOOD_GST}
     p_ok = _product()
     p_unapproved = _product(seoValidationStatus="PENDING")
     p_inactive = _product(isActive=False)
     p_nolisting = _product()
     p_no_gst = _product()
-    p_no_gst_seller = {"_id": ObjectId(), "sellerStatus": "active", "gst": {"verified": False}}
+    p_no_gst_seller = {**GOOD_SELLER_FIELDS, "_id": ObjectId(), "sellerStatus": "active",
+                      "gst": {"verified": False, "status": "pending"}}
     p_blocked = _product()
-    blocked_seller = {"_id": ObjectId(), "sellerStatus": "active", "gst": GOOD_GST, "status": "suspended"}
+    # Blocked by the governance boolean rather than by status="suspended": the
+    # sellerStatus gate precedes the blocked gate in EXCLUSION_REASONS, so a
+    # suspended status would be counted as sellerNotActive, not sellerBlocked.
+    blocked_seller = {**GOOD_SELLER_FIELDS, "_id": ObjectId(), "sellerStatus": "active",
+                      "gst": GOOD_GST, "isSuspended": True}
     p_pending_status = _product()
-    pending_seller = {"_id": ObjectId(), "sellerStatus": "pending", "gst": GOOD_GST}
+    pending_seller = {**GOOD_SELLER_FIELDS, "_id": ObjectId(), "sellerStatus": "pending", "gst": GOOD_GST}
 
     async def build(db):
         await _insert(
@@ -116,13 +137,18 @@ def test_reasons_sum_to_total_and_are_per_product():
     report, _, _ = _seed_and_report(build)
     reasons = report["publicationIneligibilityReasons"]
     assert sum(reasons.values()) == report["totalProducts"] == 7
-    assert reasons["publishable"] == 1
-    assert reasons["seoNotApproved"] == 1
-    assert reasons["productDeletedOrInactive"] == 1
-    assert reasons["noActiveListing"] == 1
+    # Two products are public: p_ok, and p_pending_status (sellerStatus is not a
+    # visibility condition). p_unapproved has no listing, so its first failing
+    # gate is noActiveListing, not seoNotApproved.
+    assert reasons["publishable"] == 2
+    assert reasons["noActiveListing"] == 3
     assert reasons["gstNotVerified"] == 1
     assert reasons["sellerBlocked"] == 1
-    assert reasons["sellerStatusNotPublishable"] == 1
+
+    # Retired codes are never produced (services.publication_decision._RETIRED_REASONS).
+    assert "seoNotApproved" not in reasons
+    assert "productDeletedOrInactive" not in reasons
+    assert "sellerStatusNotPublishable" not in reasons
 
 
 def test_missing_seller_is_counted_as_seller_missing():

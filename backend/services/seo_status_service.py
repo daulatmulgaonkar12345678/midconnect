@@ -68,6 +68,63 @@ def _job_is_open(job: Optional[Dict[str, Any]]) -> bool:
     return bool(job) and job.get("status") in q.OPEN_STATUSES
 
 
+# ---------------------------------------------------------- seller-safe failures
+# The queue stores ``lastError`` as "<ExceptionType>: <message>" (secret-redacted
+# by ``seo_refresh_queue.sanitize_error``) plus a machine class. Neither the type
+# name nor the message is seller-facing: they name internal components, and they
+# describe a system fault the seller cannot act on. Sellers get the CLASS and a
+# plain-language explanation instead; the raw text stays in the admin view.
+SELLER_FAILURE_MESSAGES = {
+    q.FAILURE_CLASS_TRANSIENT: (
+        "A temporary system problem stopped this attempt. It will be retried "
+        "automatically, so no action is needed."
+    ),
+    q.FAILURE_CLASS_PERMANENT: (
+        "Your product's data is incomplete or unavailable, so the SEO text could "
+        "not be generated. Updating your product details will let us try again."
+    ),
+    q.FAILURE_CLASS_QUALITY_GATE: (
+        "The SEO text we generated did not meet our quality rules, so it was not "
+        "published. Your existing content is unchanged; a later update or a "
+        "content improvement will trigger another attempt."
+    ),
+}
+SELLER_FAILURE_MESSAGE_UNKNOWN = (
+    "SEO content could not be generated. No action is needed; we will try again."
+)
+
+
+def seller_failure_class(
+    state: str,
+    product: Dict[str, Any],
+    job: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """The seller-safe failure class for a product, or None.
+
+    Two different job shapes mean "the seller should know why content is missing":
+
+    * ``FAILED`` -- the job is terminal with ``failureClass`` permanent/transient.
+    * ``REJECTED`` -- the job COMPLETED and the content failed the quality gate, so
+      the worker records ``failureClass=quality_rejected`` on a *completed* job.
+      Without this branch a quality rejection had no seller-facing explanation at
+      all, because ``seoState`` is REJECTED rather than FAILED.
+
+    Only a known class is passed through: an unrecognised value (an older or newer
+    writer) is reported as None rather than echoed to the seller, and a class is
+    never reported for a product whose state does not describe a failure.
+    """
+    if job is None:
+        return None
+    failure_class = job.get("failureClass")
+    if failure_class not in q.FAILURE_CLASSES:
+        return None
+    if state == STATE_FAILED:
+        return failure_class
+    if state == STATE_REJECTED and failure_class == q.FAILURE_CLASS_QUALITY_GATE:
+        return failure_class
+    return None
+
+
 def source_changed(product: Dict[str, Any], category_name: Optional[str]) -> bool:
     """True when the product source no longer matches the fingerprint the stored SEO
     was generated from. This is the same comparison the worker uses to decide a
@@ -174,6 +231,7 @@ def seller_view(
     """Seller-safe status. No attempt counts, lease owners, fingerprints or raw errors."""
     stale = source_changed(product, (category or {}).get("name"))
     state = derive_seo_state(product, job, stale_source=stale)
+    failure_class = seller_failure_class(state, product, job)
     blockers = publication_blockers(product, listing, seller, category)
     eligible = not blockers
 
@@ -189,11 +247,21 @@ def seller_view(
         "seoValidationErrors": _safe_validation_errors(product.get("seoValidationErrors")),
         "lastProcessedAt": _iso(product.get("seoFreshAt")),
         "needsRegeneration": state in (STATE_STALE, STATE_FAILED) or product.get("seoValidationStatus") is None,
-        "lastFailureMessage": (job or {}).get("lastError") if state == STATE_FAILED else None,
-        # Seller-facing: WHY it failed, without the raw error text. "quality_rejected"
-        # means the generated text did not meet the SEO gate, which is not a system
-        # fault; "transient" may clear itself on retry; "permanent" needs a data fix.
-        "lastFailureClass": (job or {}).get("failureClass") if state == STATE_FAILED else None,
+        # Seller-facing: WHY content is missing, in plain language. The raw
+        # "<ExceptionType>: <message>" from the job is deliberately NOT exposed --
+        # see SELLER_FAILURE_MESSAGES. The exact text stays in the admin view.
+        "lastFailureMessage": (
+            SELLER_FAILURE_MESSAGES.get(failure_class, SELLER_FAILURE_MESSAGE_UNKNOWN)
+            # A FAILED job always has an explanation. A job written before
+            # failureClass existed has no class, and an old job must not silently
+            # lose its message -- it gets the generic wording instead.
+            if failure_class or state == STATE_FAILED else None
+        ),
+        # "quality_rejected" means the generated text did not meet the SEO gate,
+        # which is not a system fault; "transient" may clear itself on retry;
+        # "permanent" needs a data fix. Reported for a quality rejection too, which
+        # is a COMPLETED job and therefore not a FAILED state.
+        "lastFailureClass": failure_class,
         "publication": {
             "eligible": eligible,
             "explanation": explanation,
@@ -228,7 +296,10 @@ def admin_view(
         "queue": None if job is None else {
             "status": job.get("status"),
             "attempts": int(job.get("attempts", 0)),
-            "maxAttempts": int(job.get("maxAttempts", q.DEFAULT_MAX_ATTEMPTS)),
+            # Reported through the same normalizer the claim filter uses, so the
+            # admin view cannot advertise a ceiling (0, negative, null) that the
+            # queue has already replaced with the default.
+            "maxAttempts": q.normalize_max_attempts(job.get("maxAttempts")),
             "nextAttemptAt": _iso(job.get("nextAttemptAt")),
             "lastProcessedAt": _iso(job.get("completedAt")),
             "lastError": job.get("lastError"),

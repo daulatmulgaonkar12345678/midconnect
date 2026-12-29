@@ -153,18 +153,21 @@ def test_successful_hard_delete_queues_exactly_one_product_refresh():
 
 
 def test_failed_hard_delete_queues_nothing():
+    """A hard delete that removed no document is a 404, and queues no SEO refresh."""
     seller, listing, product = ObjectId(), ObjectId(), ObjectId()
 
     async def scenario(db):
         await db.sellerListings.insert_one({"_id": listing, "sellerId": seller, "productId": product})
         wrapped = _DbWith(db, _FailingDeleteCollection(db.sellerListings))
-        result = await _route_handler(wrapped)(
-            listing_id=str(listing), seller=_seller_doc(seller), hardDelete=True
-        )
-        return result, await db.seo_refresh_jobs.count_documents({})
+        with pytest.raises(HTTPException) as exc:
+            await _route_handler(wrapped)(
+                listing_id=str(listing), seller=_seller_doc(seller), hardDelete=True
+            )
+        return exc.value, await db.seo_refresh_jobs.count_documents({})
 
-    result, job_count = asyncio.run(_with_db(scenario))
-    assert result == {"message": "Listing permanently deleted"}  # response contract unchanged
+    error, job_count = asyncio.run(_with_db(scenario))
+    assert error.status_code == 404
+    assert error.detail == "Listing not found"
     assert job_count == 0
 
 
@@ -213,18 +216,21 @@ def test_successful_archive_queues_exactly_one_product_refresh_and_syncs_fields(
 
 
 def test_failed_archive_queues_nothing():
+    """An archive that matched no document is a 404, and queues no SEO refresh."""
     seller, listing, product = ObjectId(), ObjectId(), ObjectId()
 
     async def scenario(db):
         await db.sellerListings.insert_one({"_id": listing, "sellerId": seller, "productId": product})
         wrapped = _DbWith(db, _FailingUpdateCollection(db.sellerListings))
-        result = await _route_handler(wrapped)(
-            listing_id=str(listing), seller=_seller_doc(seller), hardDelete=False
-        )
-        return result, await db.seo_refresh_jobs.count_documents({})
+        with pytest.raises(HTTPException) as exc:
+            await _route_handler(wrapped)(
+                listing_id=str(listing), seller=_seller_doc(seller), hardDelete=False
+            )
+        return exc.value, await db.seo_refresh_jobs.count_documents({})
 
-    result, job_count = asyncio.run(_with_db(scenario))
-    assert result == {"message": "Listing archived", "status": "archived"}  # contract unchanged
+    error, job_count = asyncio.run(_with_db(scenario))
+    assert error.status_code == 404
+    assert error.detail == "Listing not found"
     assert job_count == 0
 
 
@@ -262,13 +268,19 @@ def test_ownership_filter_is_applied_at_the_write_not_only_the_lookup():
                 seen["filter"] = flt
                 return await super().delete_one(flt, *a, **k)
 
-        await _route_handler(_DbWith(db, _Spy(db.sellerListings)))(
-            listing_id=str(listing), seller=_seller_doc(owner), hardDelete=True
+        # The write removes nothing, so the handler must fail closed with a 404.
+        with pytest.raises(HTTPException) as exc:
+            await _route_handler(_DbWith(db, _Spy(db.sellerListings)))(
+                listing_id=str(listing), seller=_seller_doc(owner), hardDelete=True
+            )
+        return seen.get("filter"), exc.value.status_code, (
+            await db.seo_refresh_jobs.count_documents({})
         )
-        return seen["filter"]
 
-    flt = asyncio.run(_with_db(scenario))
+    flt, status, job_count = asyncio.run(_with_db(scenario))
+    assert status == 404
     assert flt == {"_id": listing, "sellerId": owner}
+    assert job_count == 0
 
 
 # ------------------------------------------------------- queue failure isolation

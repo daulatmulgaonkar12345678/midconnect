@@ -16,6 +16,7 @@ NO AI dependency - deterministic templates that Google loves.
 """
 
 import re
+import math
 import logging
 import hashlib
 from typing import Dict, Any, Optional, List, Tuple
@@ -99,6 +100,14 @@ def get_template_type(slug: str, city: Optional[str] = None, intent: Optional[st
     return TEMPLATE_TYPES[h % len(TEMPLATE_TYPES)]
 
 
+#: The only string shapes accepted as a version: an optionally signed decimal or
+#: exponent literal. Everything the reconciler's ``$convert`` to double rejects is
+#: rejected here too -- ``"nan"``, ``"inf"``, ``"Infinity"``, ``"1_0"`` (Python's
+#: ``float()`` accepts underscores, BSON does not), comma decimals and non-ASCII
+#: digits -- so the Python gate and the aggregation cannot disagree.
+_VERSION_STRING_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
+
 def seo_version_number(value: Any) -> float:
     """The numeric value of a stored SEO version, whatever type it was written as.
 
@@ -107,21 +116,51 @@ def seo_version_number(value: Any) -> float:
     string against a number, so an unnormalised comparison raises TypeError and
     turns a data-shape issue into a retryable-looking worker crash.
 
-    Missing, null and unparseable values return 0.0 -- "never versioned", the
-    fail-closed state, matching ``_version_number_expr`` in the reconciler
-    (``$convert ... onError 0, onNull 0``). Booleans are rejected explicitly:
-    ``True`` is an ``int`` in Python and would otherwise read as version 1.
+    Every unusable value returns 0.0 -- "never versioned", the fail-closed state,
+    which makes the product a migration candidate. That covers a missing field, an
+    explicit null, a malformed or unsupported value, a bool, a negative number and
+    a non-finite one (``nan``, ``inf``, ``-inf``, and the strings ``"nan"`` /
+    ``"inf"`` / ``"1e999"``).
+
+    Why each guard exists:
+
+    * ``bool`` is rejected before the numeric branch: ``True`` is an ``int`` in
+      Python and would otherwise read as version 1.
+    * ``math.isfinite`` rejects NaN and both infinities. ``nan < 8`` is False, so
+      an unguarded NaN silently disabled version migration for that product
+      instead of failing closed.
+    * A negative version is nonsense rather than merely old, so it is clamped to
+      0.0 instead of sorting below every real version by accident.
+    * Strings are matched against a strict numeric pattern before ``float()``, so
+      Python cannot accept a string that the reconciler's ``$convert`` rejects.
+
+    This mirrors ``_version_number_expr`` in ``seo_refresh_reconciler`` one for
+    one; a regression test runs both against the same value table.
     """
     if value is None or isinstance(value, bool):
         return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
+
     if isinstance(value, str):
+        text = value.strip()
+        if not _VERSION_STRING_RE.match(text):
+            return 0.0
         try:
-            return float(value.strip())
+            number = float(text)
         except (TypeError, ValueError):
             return 0.0
-    return 0.0
+    elif isinstance(value, (int, float)):
+        # int is unbounded in Python, so float() can raise OverflowError on a huge
+        # integer; a version that cannot be represented is not a usable version.
+        try:
+            number = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return 0.0
+    else:
+        return 0.0
+
+    if not math.isfinite(number) or number < 0:
+        return 0.0
+    return number
 
 
 class SEOService:

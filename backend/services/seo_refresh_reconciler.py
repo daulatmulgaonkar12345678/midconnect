@@ -13,14 +13,23 @@ Read-only unless apply=True. Default is dry-run.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from bson import ObjectId
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from services import seo_category_events as cat_events
 from services import seo_refresh_queue as q
 
 logger = logging.getLogger("seo_refresh_reconciler")
+
+
+class LeaseLostError(RuntimeError):
+    """This instance no longer holds the tick lease; it must not write."""
+
+
 
 DEFAULT_BATCH = 200
 DEFAULT_MAX_ENQUEUE = 500
@@ -77,10 +86,42 @@ def _version_number_expr(field: str) -> Dict[str, Any]:
     ``onNull: 0`` covers an explicit null and a missing field alike. Version
     numbers are small integers, which a double represents exactly.
 
+    D4 (2026-12-23): a bare ``$convert`` was NOT fail-closed, because it passes
+    three shapes straight through. ``$convert`` parses ``"nan"`` and ``"inf"`` to
+    NaN and Infinity instead of erroring; an infinity then compares False against
+    ``$lt: [value, SEO_VERSION]`` and strands the product forever, and NaN
+    compares False against everything. A boolean converts to 1.0, so a document
+    holding ``seoVersion: true`` read as version 1. A negative value sorted below
+    every real version. The expression now applies the same guards as
+    :func:`services.seo_service.seo_version_number`: a bool, a non-finite value
+    and a negative value all become 0, and a string is trimmed before conversion
+    (``$convert`` rejects ``" 1 "``; Python's ``float()`` accepts it).
+
+    Non-finite detection is ``$subtract: [v, v]``: ``NaN - NaN`` and ``Inf - Inf``
+    are both NaN, and a NaN result is never ``$eq`` to 0. For every finite value
+    the difference is exactly 0, so the test needs no epsilon.
+
     Read-only expression: product documents are never rewritten to normalise a
     version.
     """
-    return {"$convert": {"input": "$" + field, "to": "double", "onError": 0, "onNull": 0}}
+    if not field.startswith("$"):
+        field = "$" + field
+    raw_type = {"$type": field}
+    trimmed = {"$convert": {"input": {"$cond": [
+        {"$eq": [raw_type, "string"]},
+        {"$trim": {"input": field}},
+        field,
+    ]}, "to": "double", "onError": 0, "onNull": 0}}
+    return {"$let": {"vars": {"v": trimmed}, "in": {"$cond": [
+        # Unsupported type (bool), non-finite, or negative -> "never versioned".
+        {"$or": [
+            {"$eq": [raw_type, "bool"]},
+            {"$ne": [{"$subtract": ["$$v", "$$v"]}, 0]},
+            {"$lt": ["$$v", 0]},
+        ]},
+        0,
+        "$$v",
+    ]}}}
 
 
 def _version_gap_clause() -> Dict[str, Any]:
@@ -267,12 +308,20 @@ async def reconcile(
     # are not skipped: the next call resumes from the last handled row.
     last_handled = None
     capped = False
+    queue_unavailable = False
     for row in work:
         if apply:
             if enqueued >= max_enqueue:
                 capped = True
                 break
-            await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "reconciliation")
+            outcome = await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "reconciliation")
+            # A deferred enqueue means the queue is unavailable (unique index not
+            # verified). Treat it exactly like a failure: stop BEFORE this row so the
+            # cursor cannot advance past a product that was never enqueued.
+            if isinstance(outcome, dict) and outcome.get("deferred"):
+                capped = True
+                queue_unavailable = True
+                break
             enqueued += 1
         last_handled = row["_id"]
 
@@ -291,6 +340,7 @@ async def reconcile(
         next_after = window_end
     report = {
         "mode": "apply" if apply else "dry-run",
+        "queueUnavailable": queue_unavailable,
         "scanned": stale,
         "stale": stale,
         "manualReview": manual_review,
@@ -311,42 +361,449 @@ CURSOR_KEY = "product_reconcile"
 DEFAULT_INTERVAL_SECONDS = 300
 
 
-async def load_cursor(db) -> Optional[ObjectId]:
-    """Return the persisted resume point (last handled product _id), or None to restart."""
+async def load_cursor(db, *, lease=None) -> Optional[ObjectId]:
+    """Return the persisted resume point (last handled product _id), or None to restart.
+
+    The resume point lives in the SAME document as the tick lease (``CURSOR_KEY`` and
+    ``LEASE_KEY`` are the same value), which is what makes a fenced cursor write a
+    single atomic operation. ``lease`` is accepted for symmetry with ``save_cursor``
+    and is not needed to read: a stale owner reading a cursor cannot corrupt it.
+    """
     doc = await db[CURSOR_COLLECTION].find_one({"_id": CURSOR_KEY})
     return doc.get("afterId") if doc else None
 
 
-async def save_cursor(db, after_id: Optional[ObjectId]) -> None:
-    """Persist the resume point. None resets to the start (a full pass completed)."""
-    await db[CURSOR_COLLECTION].update_one(
-        {"_id": CURSOR_KEY},
-        {"$set": {"afterId": after_id}},
-        upsert=True,
+async def save_cursor(db, after_id: Optional[ObjectId], *, lease=None) -> bool:
+    """Persist the resume point. None resets to the start (a full pass completed).
+
+    ATOMIC FENCING. The resume point and the tick lease are the SAME DOCUMENT
+    (``CURSOR_KEY == LEASE_KEY``), so "do I still own the lease?" and "write the
+    cursor" are ONE conditional ``find_one_and_update``: the ownership filter and the
+    update are applied by MongoDB as a single atomic operation on a single document.
+    There is no window between a check and a write, because there is no separate
+    check -- an earlier version awaited a ``fence()`` callback and then wrote, and a
+    takeover landing between those two awaits let a superseded instance commit a
+    cursor point computed from a scan another instance had already moved past.
+
+    The filter requires, at the instant of the write:
+
+      * the document still carries THIS lease's ``token`` and ``owner``, and
+      * that lease is still unexpired (``expiresAt > now``).
+
+    Those two conditions make the write and a competing ``acquire()`` mutually
+    exclusive even though they are different operations: a takeover only succeeds by
+    changing ``token``, and a single-document update is atomic, so exactly one of
+    "the old owner writes" and "the new owner acquires" can be observed first. If the
+    acquire is first the token no longer matches; if the write is first the write was
+    made while the old lease was still valid. Either order is consistent, and in the
+    losing case this method raises ``LeaseLostError`` WITHOUT touching the document.
+
+    Both cursor operations are fenced the same way:
+
+      * ADVANCING (``after_id`` given) uses ``$max``, so it can never install a
+        smaller ``afterId`` than the one stored.
+      * RESET (``after_id is None``) is a ``$set`` of ``afterId: None`` -- a wrap is
+        by definition a move back to the start, and ``$max`` ignores null -- plus
+        ``wrappedAt`` / ``lastPassAt`` so a completed pass is visible as such.
+
+    Monotonicity therefore holds for the advancing write only; the wrap is safe
+    because only the current lease owner can perform it.
+
+    ``lease=None`` is the unfenced single-writer path (tooling and tests that hold the
+    database directly). The production scheduler always passes its lease, so every
+    cursor write the application makes is fenced.
+
+    Timestamps: ``lastTickAt`` is written by EVERY successful call (liveness);
+    ``lastPassAt``/``wrappedAt`` only on a wrap (completeness signal).
+
+    Raises ``LeaseLostError`` when the lease was superseded; nothing is written then.
+    """
+    now = datetime.now(timezone.utc)
+
+    if lease is None:
+        # Unfenced path: no ownership to assert. Upsert is safe here precisely because
+        # nothing is being claimed -- there is no other writer to fence against.
+        if after_id is None:
+            await db[CURSOR_COLLECTION].update_one(
+                {"_id": CURSOR_KEY},
+                {"$set": {
+                    "afterId": None,
+                    "wrappedAt": now,
+                    "lastPassAt": now,
+                    "lastTickAt": now,
+                    "updatedAt": now,
+                }},
+                upsert=True,
+            )
+            return True
+        await db[CURSOR_COLLECTION].update_one(
+            {"_id": CURSOR_KEY},
+            {"$max": {"afterId": after_id}, "$set": {"updatedAt": now, "lastTickAt": now}},
+            upsert=True,
+        )
+        return True
+
+    token = getattr(lease, "token", None)
+    owner = getattr(lease, "owner", None)
+    if not token:
+        # Not holding a lease at all is the same outcome as having lost it.
+        raise LeaseLostError(
+            "reconciler cursor write refused: this instance does not hold the tick lease"
+        )
+
+    fenced_filter = {
+        "_id": CURSOR_KEY,
+        "token": token,
+        "owner": owner,
+        "expiresAt": {"$gt": now},
+    }
+    if after_id is None:
+        update: Dict[str, Any] = {"$set": {
+            "afterId": None,
+            "wrappedAt": now,
+            "lastPassAt": now,
+            "lastTickAt": now,
+            "updatedAt": now,
+        }}
+    else:
+        update = {
+            "$max": {"afterId": after_id},
+            "$set": {"updatedAt": now, "lastTickAt": now},
+        }
+
+    # No upsert: an upsert here would create a document that asserts ownership, which
+    # is exactly what the fence refuses to let a stale owner do.
+    doc = await db[CURSOR_COLLECTION].find_one_and_update(
+        fenced_filter, update, return_document=ReturnDocument.AFTER,
     )
+    if doc is None:
+        # Stop believing we own the lease: renew() and a later write must both fail.
+        lease.token = None
+        lease.expires_at = None
+        raise LeaseLostError(
+            "reconciler cursor write refused: this instance no longer holds the tick lease"
+        )
+    return True
+
+
+# One tick at a time per event loop. A second caller WAITS rather than running a
+# concurrent scan, so a single process can never load-check-and-store the cursor
+# from two interleaved ticks (the classic read-modify-write regression). The lock is
+# rebuilt when the running loop changes, so a new process loop or a test using
+# asyncio.run() never inherits a lock bound to a dead loop.
+_tick_lock = None
+_tick_lock_loop = None
+
+
+def _single_flight_lock():
+    import asyncio
+    global _tick_lock, _tick_lock_loop
+    loop = asyncio.get_running_loop()
+    if _tick_lock is None or _tick_lock_loop is not loop:
+        _tick_lock = asyncio.Lock()
+        _tick_lock_loop = loop
+    return _tick_lock
 
 
 async def run_scheduled_tick(db, *, batch_size: int = DEFAULT_BATCH,
-                             max_enqueue: int = DEFAULT_MAX_ENQUEUE) -> Dict[str, Any]:
+                             max_enqueue: int = DEFAULT_MAX_ENQUEUE,
+                             lease=None) -> Dict[str, Any]:
     """Process exactly one bounded batch, resuming from the durable cursor.
 
     Category events are resumed first (interrupted category fan-outs). Then one
     bounded batch of products is processed from the durable cursor.
+
+    Serialised within this process by ``_single_flight_lock``: overlapping calls wait
+    for the tick in flight instead of scanning at the same time.
+
+    ``lease`` is the cross-instance tick lease. When supplied it is renewed twice
+    during the tick -- once after the scan/enqueue phase and once immediately before
+    the cursor write -- so a tick that runs longer than the lease TTL keeps its
+    ownership instead of silently becoming stale. Renewal is deliberately placed
+    BEFORE the durable write rather than on a background timer: the cursor write is
+    the only irreversible effect, and a timer can always be starved by a long
+    synchronous database call, whereas a check immediately before the write cannot.
+    If renewal fails the owner has been superseded; ``save_cursor`` then refuses to
+    write and the tick reports ``leaseLost`` instead of committing a cursor point
+    derived from a scan another instance may have already moved past.
     """
-    category_recovery = await cat_events.recover_events(db)
-    after_id = await load_cursor(db)
-    report = await reconcile(
-        db, apply=True, batch_size=batch_size, max_enqueue=max_enqueue, after_id=after_id,
-    )
-    next_id = ObjectId(report["nextAfterId"]) if report["nextAfterId"] else None
-    await save_cursor(db, next_id)
+    async with _single_flight_lock():
+        # While the queue is unavailable (unique dedupe index unverified) every enqueue
+        # would be deferred, so a tick could only churn: no product would be handled and
+        # no category event could be retired safely. Skip the pass entirely and leave the
+        # cursor untouched; the scheduler retries on its next interval.
+        availability = q.queue_availability(db)
+        if not availability["available"]:
+            return {
+                "mode": "skipped",
+                "skipped": True,
+                "reason": availability["reason"] or "queue unavailable",
+                "queueState": availability["state"],
+                "resumedFrom": None,
+                "categoryEvents": None,
+                "enqueued": 0,
+            }
+        category_recovery = await cat_events.recover_events(db)
+        after_id = await load_cursor(db)
+        report = await reconcile(
+            db, apply=True, batch_size=batch_size, max_enqueue=max_enqueue, after_id=after_id,
+        )
+        next_id = ObjectId(report["nextAfterId"]) if report["nextAfterId"] else None
+
+        # A long scan may have consumed most of the lease. Renew before the durable
+        # write so a tick that overran its TTL cannot commit a stale cursor point.
+        lease_lost = False
+        if lease is not None:
+            try:
+                if not await lease.renew():
+                    lease_lost = True
+            except Exception as e:
+                # A renewal we could not confirm is not a licence to write.
+                logger.warning(
+                    "SEO reconciler lease renewal failed before cursor write: %s",
+                    type(e).__name__,
+                )
+                lease_lost = True
+
+        if lease_lost:
+            # Ownership of the scan is no longer ours: discard the result. The cursor
+            # stays where it was, so the next owner re-scans this window. Replay is
+            # safe (enqueue is deduplicated) and nothing is skipped.
+            logger.warning(
+                "SEO reconciler tick discarded: lease lost after scanning; cursor not advanced"
+            )
+            report["mode"] = "lease-lost"
+            report["leaseLost"] = True
+            report["nextAfterId"] = str(after_id) if after_id else None
+            report["done"] = False
+            report["resumedFrom"] = str(after_id) if after_id else None
+            report["categoryEvents"] = category_recovery
+            return report
+
+        # One atomic fenced write: the ownership check and the cursor update are the
+        # same conditional find_one_and_update, so no takeover can slip in between
+        # them. A LeaseLostError here means the lease moved on after the renew above
+        # (or during the write attempt) and the cursor must stay where it is.
+        try:
+            await save_cursor(db, next_id, lease=lease)
+        except LeaseLostError:
+            logger.warning(
+                "SEO reconciler tick discarded: lease lost at cursor write; cursor not advanced"
+            )
+            report["mode"] = "lease-lost"
+            report["leaseLost"] = True
+            report["nextAfterId"] = str(after_id) if after_id else None
+            report["done"] = False
+            report["resumedFrom"] = str(after_id) if after_id else None
+            report["categoryEvents"] = category_recovery
+            return report
     report["resumedFrom"] = str(after_id) if after_id else None
     report["categoryEvents"] = category_recovery
     return report
 
 
+# ---------------------------------------------------------------------------
+# Cross-instance tick lease
+# ---------------------------------------------------------------------------
+# The scheduler is enabled by default and a deployment can run more than one
+# application instance (Render replicas, several uvicorn/gunicorn workers). The
+# asyncio lock above is PER PROCESS: it serialises ticks inside one interpreter and
+# proves nothing about a second one, so without this lease every instance would run
+# its own full sweep of the catalogue on every interval.
+#
+# The lease is one MongoDB document, and it is deliberately WEAK:
+#
+#   * every acquisition carries an expiry and an expired lease is immediately
+#     acquirable, so a crashed instance can never block reconciliation for good;
+#   * a fresh token per acquisition fences renew and release, so a stale owner that
+#     lost the lease (expiry, clock skew, a long GC pause) can neither extend nor
+#     delete it;
+#   * acquisition is a single atomic find_one_and_update, so two instances racing
+#     produce exactly one winner.
+#
+# It is coordination, not correctness. A tick that runs twice is still safe: the
+# cursor write is monotonic (save_cursor) and every enqueue is deduplicated by the
+# queue's partial unique index. The lease only stops duplicated WORK.
+#
+# A database error during acquire/renew is not fatal: the tick is skipped for this
+# interval and retried, which is the same posture as a failed tick.
+
+LEASE_COLLECTION = "seo_reconciler_state"
+# DELIBERATELY the same value as CURSOR_KEY. The lease and the resume point used to be
+# two documents in this collection, which forced ownership verification and the cursor
+# write to be two separate operations and left a race between them. They are one
+# document now, so a fenced cursor write is a single atomic find_one_and_update
+# (see save_cursor). The admin health block in server.py reads the lease through this
+# name and keeps working unchanged.
+LEASE_KEY = CURSOR_KEY
+
+# Bounded on both sides: long enough that a healthy instance keeps the lease across
+# an interval, short enough that a dead instance is replaced within a few minutes.
+# Never infinite, so it can never block future reconciliation permanently.
+LEASE_MIN_TTL_SECONDS = 120
+LEASE_MAX_TTL_SECONDS = 1800
+
+
+def lease_ttl_seconds(interval: float) -> int:
+    """TTL for the tick lease: about two intervals plus slack, kept in bounds."""
+    try:
+        wanted = int(float(interval) * 2) + 60
+    except (TypeError, ValueError):
+        wanted = LEASE_MIN_TTL_SECONDS
+    return max(LEASE_MIN_TTL_SECONDS, min(LEASE_MAX_TTL_SECONDS, int(wanted)))
+
+
+class ReconcilerLease:
+    """A renewable, self-expiring MongoDB lease owned by one process.
+
+    acquire() is atomic and returns True only for the single winner. renew() and
+    release() are fenced by the acquisition token, so a stale owner cannot affect a
+    lease that has since moved on. Every lease expires, so a crash is recoverable by
+    waiting rather than by an operator.
+    """
+
+    def __init__(self, db, *, interval: float = DEFAULT_INTERVAL_SECONDS,
+                 owner: Optional[str] = None):
+        self.db = db
+        self.owner = owner or q.worker_identity()
+        self.ttl = lease_ttl_seconds(interval)
+        self.token: Optional[str] = None
+        self.expires_at: Optional[datetime] = None
+
+    @property
+    def held(self) -> bool:
+        return self.token is not None
+
+    def _collection(self):
+        return self.db[LEASE_COLLECTION]
+
+    async def acquire(self) -> bool:
+        """Take the lease, or extend it when this owner already holds it.
+
+        Returns False when another live owner holds it. A DuplicateKeyError from the
+        upsert means another instance inserted the lease first: contention, not an
+        error. Any other database error propagates so the caller can skip and retry.
+        """
+        import secrets
+
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=self.ttl)
+        token = self.token or secrets.token_hex(8)
+        # One document holds BOTH the lease fields and the cursor fields. The filter
+        # is a plain document (not a ``$and`` around the ``$or``) so the upsert fallback
+        # can still derive ``_id`` from ``_id`` + equality conditions; the ``$or`` is
+        # what makes an expired or released lease acquirable.
+        filter_ = {
+            "_id": LEASE_KEY,
+            "$or": [
+                {"owner": self.owner, "token": token},   # ours: renew in place
+                {"expiresAt": None},                     # released
+                {"expiresAt": {"$lt": now}},             # expired
+                {"expiresAt": {"$exists": False}},       # legacy / never set
+            ],
+        }
+        update = {"$set": {
+            "owner": self.owner,
+            "token": token,
+            "acquiredAt": now,
+            "expiresAt": expires,
+            "ttlSeconds": self.ttl,
+            "updatedAt": now,
+        }}
+        try:
+            doc = await self._collection().find_one_and_update(
+                filter_, update, upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            return False
+        if not doc or doc.get("token") != token or doc.get("owner") != self.owner:
+            return False
+        self.token = token
+        self.expires_at = expires
+        return True
+
+    async def renew(self) -> bool:
+        """Extend THIS owner's lease. False when the lease is no longer ours."""
+        if not self.held:
+            return False
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=self.ttl)
+        # Fenced by owner+token ONLY, deliberately. Requiring a still-unexpired lease
+        # would throw away the work of a tick that merely outran its TTL while nobody
+        # else took over -- the exact case renewal exists to survive. Ownership is what
+        # matters, and a takeover always replaces the token, so a superseded owner still
+        # fails here. After a successful renew the expiry is in the future, so no
+        # acquire() can interleave between this renewal and the fenced cursor write.
+        result = await self._collection().update_one(
+            {"_id": LEASE_KEY, "owner": self.owner, "token": self.token},
+            {"$set": {"expiresAt": expires, "updatedAt": now}},
+        )
+        if result.matched_count != 1:
+            # Expired and taken over, or released: stop believing we hold it.
+            self.token = None
+            self.expires_at = None
+            return False
+        self.expires_at = expires
+        return True
+
+    async def release(self) -> bool:
+        """Give the lease up so another instance can tick at once.
+
+        Fenced by token, so this can never free a lease a newer owner holds. The
+        document is left in place with expiresAt=None rather than deleted, so an
+        operator can still see who last held it. Best effort: never raises.
+        """
+        if not self.held:
+            return False
+        now = datetime.now(timezone.utc)
+        token = self.token
+        self.token = None
+        self.expires_at = None
+        try:
+            # Only the lease fields are cleared. The cursor fields on the same document
+            # (afterId, lastTickAt, lastPassAt) are untouched, so releasing the lease
+            # can never lose the resume point.
+            result = await self._collection().update_one(
+                {"_id": LEASE_KEY, "owner": self.owner, "token": token},
+                {"$set": {"expiresAt": None, "releasedAt": now, "updatedAt": now}},
+            )
+        except Exception as e:
+            logger.warning("SEO reconciler lease release failed: %s", type(e).__name__)
+            return False
+        return result.modified_count == 1
+
+    async def owner_of(self) -> Optional[str]:
+        """Read-only: who holds the lease right now, if anyone. Never raises."""
+        try:
+            doc = await self._collection().find_one({"_id": LEASE_KEY})
+        except Exception:
+            return None
+        if not doc:
+            return None
+        expires = doc.get("expiresAt")
+        # Normalised before the comparison, exactly as the recovery sweep does. The
+        # application client is built WITHOUT tz_aware, so a stored ``expiresAt`` is
+        # NAIVE UTC while ``datetime.now(timezone.utc)`` is AWARE; comparing the two
+        # raised TypeError out of a method documented "Never raises". The isinstance
+        # guard is kept so a missing, null or corrupt value still means "nobody holds
+        # it" instead of a raised AttributeError. Ownership and expiry semantics are
+        # unchanged -- only the comparison is made type-consistent.
+        if isinstance(expires, datetime) and (
+            q._as_aware_utc(expires) > datetime.now(timezone.utc)
+        ):
+            return doc.get("owner")
+        return None
+
+
 class SEOReconcilerScheduler:
-    """One bounded tick every ``interval`` seconds. Started/stopped with the app lifecycle."""
+    """One bounded tick every ``interval`` seconds. Started/stopped with the app lifecycle.
+
+    Ticks are coordinated ACROSS instances by :class:`ReconcilerLease`, so N replicas
+    do not each sweep the catalogue. Within one process the single-flight lock still
+    applies. The lease expires on its own, so a dead instance is replaced and can never
+    block reconciliation permanently. With ``db=None`` (tests, tooling) no lease is used
+    and the loop behaves exactly as before.
+    """
 
     def __init__(self, db, *, interval: float = DEFAULT_INTERVAL_SECONDS,
                  batch_size: int = DEFAULT_BATCH, max_enqueue: int = DEFAULT_MAX_ENQUEUE):
@@ -358,6 +815,8 @@ class SEOReconcilerScheduler:
         self.max_enqueue = max_enqueue
         self._task = None
         self._stop = None
+        # No lease without a database: tests construct the scheduler with db=None.
+        self.lease = ReconcilerLease(db, interval=interval) if db is not None else None
 
     @property
     def running(self) -> bool:
@@ -385,16 +844,31 @@ class SEOReconcilerScheduler:
             logger.exception("SEO reconciler scheduler exited with error")
         finally:
             self._task = None
+        # Free the cross-instance lease so another replica can tick immediately
+        # instead of waiting for the TTL to expire. Never fatal on shutdown.
+        if self.lease is not None:
+            try:
+                await self.lease.release()
+            except Exception as e:
+                logger.warning("SEO reconciler lease release on stop failed: %s", type(e).__name__)
         logger.info("SEO reconciler scheduler stopped")
 
     async def _loop(self) -> None:
         import asyncio
         while not self._stop.is_set():
             try:
-                report = await run_scheduled_tick(
-                    self.db, batch_size=self.batch_size, max_enqueue=self.max_enqueue,
-                )
-                logger.info("SEO reconciler tick %s", report)
+                # Cross-instance gate: only the lease owner ticks. A failed acquire is
+                # ordinary contention, not an error, so it is logged at debug level.
+                if self.lease is not None and not await self.lease.acquire():
+                    logger.debug(
+                        "SEO reconciler tick skipped: another instance holds the tick lease"
+                    )
+                else:
+                    report = await run_scheduled_tick(
+                        self.db, batch_size=self.batch_size, max_enqueue=self.max_enqueue,
+                        lease=self.lease,
+                    )
+                    logger.info("SEO reconciler tick %s", report)
             except Exception as exc:
                 # Explicit visibility: log the error type; the cursor was not advanced.
                 logger.error("SEO reconciler tick failed: %s", type(exc).__name__)

@@ -248,3 +248,51 @@ def test_seo_category_version_absence_does_not_hide_products():
             )
 
     asyncio.run(_with_app(seed, check))
+
+
+def test_queue_unavailable_does_not_hide_products():
+    """A broken SEO queue is an SEO problem, never a visibility problem.
+
+    With the unique dedupe index unbuildable (duplicate open jobs) the queue reports
+    itself unavailable and the worker stops claiming. That degraded SEO subsystem must
+    not remove a single eligible product from the public catalogue: visibility is
+    decided by listing/seller eligibility only.
+    """
+    from services import seo_refresh_queue as q
+
+    async def seed(db):
+        ctx = await _seed_catalog(db)
+        # Make the queue genuinely unavailable: a pre-existing non-unique index plus
+        # two open jobs for one entity, so the unique partial index cannot be built.
+        coll = db[q.COLLECTION_NAME]
+        await coll.create_index([("dedupeKey", 1)], name="legacy_dedupe", unique=False)
+        now = datetime.now(timezone.utc)
+        base = {
+            "entityType": "product", "eventType": "product_updated", "priority": 5,
+            "attempts": 0, "maxAttempts": 5, "sourceVersion": 1, "sourceUpdatedAt": now,
+            "createdAt": now, "updatedAt": now, "nextAttemptAt": now,
+            "lockedAt": None, "lockedBy": None,
+        }
+        await coll.insert_many([
+            {**base, "dedupeKey": f"product:{ctx[1]['seo_pending']}",
+             "entityId": str(ctx[1]["seo_pending"]), "status": q.STATUS_PENDING},
+            {**base, "dedupeKey": f"product:{ctx[1]['seo_pending']}",
+             "entityId": str(ctx[1]["seo_pending"]), "status": q.STATUS_RETRY},
+        ])
+        state = await q.verify_indexes(db, force=True)
+        return ctx, state
+
+    async def check(client, db, ctx):
+        (_, made, hidden), state = ctx
+        assert state["available"] is False, "the scenario must actually block the queue"
+        listed = {str(x) for x in _public_ids((await client.get("/api/products")).json())}
+        for seo_state, pid in made.items():
+            assert str(pid) in listed, (
+                f"product in SEO state {seo_state!r} was hidden while the SEO queue "
+                f"was unavailable ({state['state']})"
+            )
+        assert str(hidden) not in listed, (
+            "an ineligible seller's product must stay hidden regardless of SEO"
+        )
+
+    asyncio.run(_with_app(seed, check))

@@ -274,13 +274,24 @@ def test_5_rejected_seo_exposes_safe_validation_errors(client, app_module, seede
     assert body["publication"]["eligible"] is True
 
 
-def test_6_failed_generation_reports_failed_with_sanitized_error(client, app_module, seeded):
+def test_6_failed_generation_reports_failed_with_a_seller_safe_message(
+        client, app_module, seeded):
+    """Reviewed: the seller must be told a failure happened WITHOUT the raw error.
+
+    This test previously asserted ``lastFailureMessage == "ValueError: bad input"``,
+    which pinned the leak the review asked to close: the raw text is
+    ``"<ExceptionType>: <message>"``, names an internal component, and is not
+    something a seller can act on. The seller now gets plain language and the admin
+    view keeps the exact text (see test_14).
+    """
     fx = seeded(validation="PENDING",
                 job={"status": "FAILED", "attempts": 5, "lastError": "ValueError: bad input"})
     body = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
     assert body["seoState"] == "FAILED"
     assert body["needsRegeneration"] is True
-    assert body["lastFailureMessage"] == "ValueError: bad input"
+    assert body["lastFailureMessage"], "a failure must always be explained"
+    assert "ValueError" not in body["lastFailureMessage"]
+    assert "bad input" not in body["lastFailureMessage"]
     # Seller view must not leak attempt counts or lease owners.
     assert "attempts" not in body and "lockedBy" not in body
 
@@ -331,6 +342,83 @@ def test_11_admin_sees_product_level_operational_detail(client, app_module, seed
     assert body["categoryVersion"]["stamped"] == 1
     assert body["categoryVersion"]["current"] == 1
     assert body["categoryVersion"]["mismatch"] is False
+
+
+def test_13_quality_rejected_completed_job_is_reported_to_the_seller(client, app_module, seeded):
+    """A COMPLETED job with failureClass=quality_rejected still explains itself.
+
+    This is the gap the review named: the job status is COMPLETED, so the projection
+    reports REJECTED and the old FAILED-only guard returned no failure class at all.
+    The route must now report the class and a seller-safe message, and must not leak
+    the job's attempts, lease owner or raw error text.
+    """
+    fx = seeded(
+        validation="REJECTED",
+        job={"status": "COMPLETED", "attempts": 1,
+             "lastError": None, "completedAt": datetime.now(timezone.utc)},
+        product_overrides=None,
+    )
+    run(client, app_module.db.seo_refresh_jobs.update_one(
+        {"dedupeKey": f"product:{fx.product_id}"},
+        {"$set": {"failureClass": "quality_rejected", "outcome": "QUALITY_REJECTED"}},
+    ))
+
+    body = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
+
+    assert body["seoState"] == "REJECTED"
+    assert body["lastFailureClass"] == "quality_rejected"
+    assert body["lastFailureMessage"], "a rejection must carry an explanation"
+    assert "attempts" not in body and "lockedBy" not in body
+    # Reported, not enforced.
+    assert body["publication"]["eligible"] is True
+
+
+def test_14_seller_failure_message_is_not_the_raw_error_text(client, app_module, seeded):
+    """The seller gets plain language; the admin keeps the raw error."""
+    fx = seeded(validation="PENDING",
+                job={"status": "FAILED", "attempts": 5,
+                     "lastError": "LeaseLostError: claim lost its lease"})
+    run(client, app_module.db.seo_refresh_jobs.update_one(
+        {"dedupeKey": f"product:{fx.product_id}"},
+        {"$set": {"failureClass": "transient"}},
+    ))
+
+    seller = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
+    admin = _admin_get(client, app_module, fx.product_id).json()
+
+    assert seller["seoState"] == "FAILED"
+    assert seller["lastFailureClass"] == "transient"
+    assert "LeaseLostError" not in seller["lastFailureMessage"]
+    assert "LeaseLostError" not in repr(seller)
+    assert admin["queue"]["failureClass"] == "transient"
+    assert "LeaseLostError" in admin["queue"]["lastError"], (
+        "the raw error must still be available to an administrator"
+    )
+
+
+def test_15_verified_seller_visibility_does_not_depend_on_seo_state(client, app_module, seeded):
+    """SEO failure never hides a verified seller's product (independence)."""
+    from services import publication_eligibility as policy
+
+    observed = []
+    for validation, job in (
+        ("APPROVED", None),
+        ("REJECTED", {"status": "COMPLETED", "attempts": 1}),
+        ("PENDING", {"status": "FAILED", "attempts": 5,
+                     "lastError": "ValueError: bad input"}),
+        (None, None),
+    ):
+        fx = seeded(validation=validation, job=job)
+        body = _seller_get(client, app_module, fx, fx.listing_id, fx.seller_id).json()
+        observed.append((validation, body["seoState"], body["publication"]["eligible"]))
+
+    for validation, state, eligible in observed:
+        assert eligible is True, (
+            "SEO state %s (%s) must not hide a verified seller's product"
+            % (validation, state)
+        )
+    # The single policy still decides, and SEO is not one of its gates.
+    assert policy.SEO_APPROVED  # the gate exists for content, not for visibility
 
 
 def test_12_queue_job_missing_is_reported_not_invented(client, app_module, seeded):
