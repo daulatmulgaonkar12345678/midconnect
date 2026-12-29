@@ -297,8 +297,21 @@ async def fan_out_event(db, event: Dict[str, Any]) -> Dict[str, Any]:
         rows = await db.products.find(query, {"_id": 1}).sort("_id", 1).limit(FANOUT_PAGE).to_list(FANOUT_PAGE)
         if not rows:
             break
+        deferred = False
         for row in rows:
-            await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "category_version_changed")
+            outcome = await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "category_version_changed")
+            # The queue is unavailable: leave the event APPLIED with the cursor at the
+            # last fully-enqueued page, so it resumes later. Advancing the cursor past a
+            # deferred product would retire the event with that product never queued.
+            if isinstance(outcome, dict) and outcome.get("deferred"):
+                deferred = True
+                break
+        if deferred:
+            logger.warning(
+                "category event %s paused at cursor %s: SEO refresh queue unavailable",
+                event["_id"], cursor_id,
+            )
+            return event
         cursor_id = rows[-1]["_id"]
         enqueued_total += len(rows)
         await _set_event(db, event["_id"], {"fanoutCursor": cursor_id, "productsEnqueued": enqueued_total})

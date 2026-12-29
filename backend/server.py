@@ -477,7 +477,18 @@ db = None
 client = None
 mongo_connected = False
 _seo_refresh_worker = None  # SEORefreshWorker, one per process (services/seo_refresh_worker.py)
-_seo_reconciler_scheduler = None  # SEOReconcilerScheduler, opt-in (services/seo_refresh_reconciler.py)
+_seo_reconciler_scheduler = None  # SEOReconcilerScheduler (services/seo_refresh_reconciler.py)
+_seo_reconciler_start_task = None  # asyncio.Task that starts the scheduler after the delay
+# Outcome of the startup creation of the seo_refresh_jobs indexes (see
+# initialize_seo_refresh_queue_indexes). None until that task has run.
+_seo_refresh_index_status = None  # Dict from SEORefreshQueue.initialize_indexes()
+# Lifecycle coordination (created on the serving loop, see _seo_reconciler_lifecycle):
+#   * the lock serialises start() against stop(), so the scheduler can never be
+#     stopped while its own start() coroutine is still initialising it;
+#   * the event is set once when shutdown begins and is never cleared inside a
+#     lifecycle, so a start that wakes up afterwards creates nothing.
+_seo_reconciler_lifecycle_lock = None  # asyncio.Lock
+_seo_reconciler_shutdown = None  # asyncio.Event
 
 if not MONGO_URL:
     logger.error("❌ MONGO_URL environment variable is missing")
@@ -5715,11 +5726,13 @@ async def get_products_by_category(category_id: str):
             {"category_id": category_id}
         ],
     })).sort("name", 1).to_list(500)  # Sort by name ascending
+    # Same redaction as GET /products/{product_id}: this route returns whole documents.
+    from services.seo_refresh_queue import strip_product_internal_fields
     
     # Normalize field name for frontend and filter by active status
     result = []
     for prod in products:
-        serialized = serialize_mongo_doc(prod)
+        serialized = serialize_mongo_doc(strip_product_internal_fields(prod))
         serialized['isActive'] = True  # Only active products reach here
         # Ensure categoryId is present and consistent
         if "categoryId" not in serialized and "category_id" in serialized:
@@ -6419,7 +6432,9 @@ async def get_product_variants(category_id: str, family: str):
         "family": family,
         "active": True
     })).to_list(100)
-    return serialize_doc(products)
+    # Whole documents; remove the claim bookkeeping fields (see GET /products/{id}).
+    from services.seo_refresh_queue import strip_product_internal_fields
+    return serialize_doc([strip_product_internal_fields(p) for p in products])
 
 # This route MUST come AFTER all specific /products/* routes to avoid conflicts
 @api_router.get("/products/{product_id}")
@@ -6439,7 +6454,11 @@ async def get_product(product_id: str):
     if obj_id not in await publicly_listed_product_ids(db, [obj_id]):
         raise HTTPException(status_code=404, detail="Product not found")
 
-    return serialize_mongo_doc(product)
+    # The whole document is returned, so the claim bookkeeping fields
+    # (seoOwnerToken / seoOwnerDeadline / seoClaimSeq) are removed first: they
+    # identify a live worker claim and are never public payload.
+    from services.seo_refresh_queue import strip_product_internal_fields
+    return serialize_mongo_doc(strip_product_internal_fields(product))
 
 
 # ============== PRODUCT REQUEST ENDPOINTS ==============
@@ -14536,6 +14555,154 @@ async def admin_product_seo_status(product_id: str, admin: dict = Depends(requir
     return admin_view(product, job, category)
 
 
+async def seo_reconciler_runtime_status():
+    """Operational state of the automatic SEO reconciler, for the admin health route.
+
+    Exists so a scheduler that did NOT start is *visible* rather than only a log line
+    (which is all a config error produced before). Reports the resolved configuration,
+    whether a scheduler is running in this process, and the durable cursor, so an
+    operator can distinguish "disabled on purpose" from "failed to start" from
+    "running but stuck" without reading backend logs. Counts and identifiers only:
+    no job payloads, no seller data, no error text.
+    """
+    from services import seo_refresh_reconciler as _rec
+
+    status = {
+        "enabled": None,
+        "configError": None,
+        "note": None,
+        "intervalSeconds": None,
+        "batchSize": None,
+        "running": _seo_reconciler_scheduler is not None and _seo_reconciler_scheduler.running,
+        "startTaskPending": _seo_reconciler_start_task is not None
+        and not _seo_reconciler_start_task.done(),
+        "cursorPresent": None,
+        "cursorAfterId": None,
+        # Liveness: the last tick that reached a durable cursor write. Stale here
+        # means the scheduler has stopped ticking.
+        "lastTickAt": None,
+        # Completeness: the last time a full sweep of the catalogue finished (cursor
+        # wrapped). Fresh lastTickAt + stale lastPassAt = ticking, pass not finished.
+        "lastPassAt": None,
+        # Cross-instance coordination: which instance holds the tick lease, and when
+        # it expires. Null owner means no instance is ticking (or none has yet).
+        # Identifiers and timestamps only; no payloads, no seller data.
+        "tickLeaseOwner": None,
+        "tickLeaseExpiresAt": None,
+    }
+    try:
+        enabled, interval, batch, note = seo_reconciler_settings()
+        status.update({
+            "enabled": enabled,
+            "intervalSeconds": interval,
+            "batchSize": batch,
+            "note": note,
+        })
+    except SEOReconcilerConfigError as e:
+        # A bad value means the scheduler never starts. Surface the reason here so it
+        # cannot be missed by someone who never reads the startup log.
+        status["configError"] = str(e)
+    try:
+        doc = await db[_rec.CURSOR_COLLECTION].find_one({"_id": _rec.CURSOR_KEY}) or {}
+        after_id = doc.get("afterId")
+        status["cursorPresent"] = after_id is not None
+        status["cursorAfterId"] = str(after_id) if after_id is not None else None
+        # lastPassAt is written only by a wrap. The older wrappedAt field carries the
+        # same value, so documents written before lastPassAt existed still report.
+        # ``or``, not a default argument: a document may carry ``lastPassAt: None``
+        # while still holding the older ``wrappedAt`` value.
+        passed = doc.get("lastPassAt") or doc.get("wrappedAt")
+        status["lastPassAt"] = passed.isoformat() if isinstance(passed, datetime) else None
+        ticked = doc.get("lastTickAt")
+        status["lastTickAt"] = ticked.isoformat() if isinstance(ticked, datetime) else None
+    except Exception as e:
+        status["cursorError"] = type(e).__name__
+    # The tick lease lives in the same collection. Reported separately so a failure
+    # reading it cannot hide the cursor state above.
+    try:
+        if db is not None:
+            lease = await db[_rec.LEASE_COLLECTION].find_one({"_id": _rec.LEASE_KEY})
+            if lease:
+                expires = lease.get("expiresAt")
+                # The application client is built WITHOUT tz_aware (see the
+                # AsyncIOMotorClient call above), so a datetime read back here is NAIVE
+                # UTC while datetime.now(timezone.utc) is AWARE. Comparing them raises
+                # TypeError, which the except below would turn into tickLeaseError --
+                # reporting "no instance is ticking" for a perfectly healthy lease.
+                # Normalise the stored value instead of changing the global client
+                # configuration. Semantics are otherwise unchanged: only a lease that
+                # is a datetime and not yet expired is reported as held.
+                expires_utc = make_timezone_aware(expires)
+                live = (
+                    expires_utc is not None
+                    and expires_utc > datetime.now(timezone.utc)
+                )
+                status["tickLeaseOwner"] = lease.get("owner") if live else None
+                status["tickLeaseExpiresAt"] = (
+                    expires.isoformat() if isinstance(expires, datetime) else None
+                )
+    except Exception as e:
+        status["tickLeaseError"] = type(e).__name__
+    return status
+
+
+def _seoq_dedupe_block() -> dict:
+    """The queue's index verdict, shaped like the startup record.
+
+    The live verdict wins: ``_seo_refresh_index_status`` is written once by the startup
+    task, so it would keep reporting a verdict for a database the queue has since
+    re-verified. That global is only a fallback for the window before the first
+    verification completes.
+    """
+    try:
+        from services import seo_refresh_queue as seoq
+        if db is not None:
+            st = seoq.queue_availability(db)
+            if st["state"] != seoq.STATE_UNKNOWN:
+                return {
+                    "status": st["indexStatus"],
+                    "dedupeIndex": st["dedupeIndex"],
+                    "conflictCount": st["conflictCount"],
+                    "conflicts": st["conflicts"],
+                    "error": st["error"],
+                }
+    except Exception as e:
+        return {"status": "unknown", "dedupeIndex": None, "conflictCount": 0,
+                "conflicts": [], "error": type(e).__name__}
+    if _seo_refresh_index_status:
+        return dict(_seo_refresh_index_status)
+    return {"status": "unknown", "dedupeIndex": None, "conflictCount": 0,
+            "conflicts": [], "error": None}
+
+
+def _seoq_availability_payload() -> dict:
+    """Queue availability for the admin health route. Read-only; safe when db is missing."""
+    try:
+        from services import seo_refresh_queue as seoq
+        if db is None:
+            return {
+                "state": "unknown", "available": None, "indexStatus": "unknown",
+                "reason": "database not connected", "verifiedAt": None,
+                "conflictCount": 0, "conflicts": [],
+            }
+        st = seoq.queue_availability(db)
+        return {
+            "state": st["state"],
+            "available": st["available"],
+            "indexStatus": st["indexStatus"],
+            "reason": st["reason"],
+            "verifiedAt": st["verifiedAt"],
+            "conflictCount": st["conflictCount"],
+            "conflicts": st["conflicts"],
+        }
+    except Exception as e:
+        return {
+            "state": "unknown", "available": None, "indexStatus": "unknown",
+            "reason": type(e).__name__, "verifiedAt": None,
+            "conflictCount": 0, "conflicts": [],
+        }
+
+
 @api_router.get("/admin/seo/refresh-queue/health")
 async def admin_seo_refresh_queue_health(admin: dict = Depends(require_admin)):
     """
@@ -14556,6 +14723,13 @@ async def admin_seo_refresh_queue_health(admin: dict = Depends(require_admin)):
         "counts": counts,
         "oldestPendingAgeSeconds": oldest_age_seconds,
         "workerRunning": _seo_refresh_worker is not None and _seo_refresh_worker.running,
+        # Whether the queue is usable at all, whether deduplication is actually
+        # enforced by the database, and if not, why. Read-only: nothing here repairs
+        # the data, and nothing here changes availability.
+        "availability": _seoq_availability_payload(),
+        # Live verdict first, startup record as the early-boot fallback.
+        "dedupeIndex": _seoq_dedupe_block(),
+        "reconciler": await seo_reconciler_runtime_status(),
     }
 
 
@@ -14593,6 +14767,13 @@ async def internal_revalidate_product_seo(product_id: str, request: Request):
         raise HTTPException(status_code=refusal.status, detail=refusal.reason)
 
     job = await SEORefreshQueue(db).enqueue(ENTITY_PRODUCT, str(oid), "manual_revalidate")
+    if isinstance(job, dict) and job.get("deferred"):
+        # The queue is unavailable: nothing was written. Say so instead of reporting
+        # "queued" for a request that was only deferred.
+        return {
+            "queued": False, "deferred": True, "productId": str(oid),
+            "status": job.get("status"), "reason": job.get("reason"),
+        }
     return {"queued": True, "productId": str(oid), "status": job.get("status")}
 
 
@@ -15257,6 +15438,246 @@ async def root_health_alt():
 
 # ================== APP EVENTS ==================
 
+# ---------------------------------------------------------------- SEO reconciler config
+# One place parses and validates the reconciler switches, so startup can report a bad
+# value clearly instead of starting a scheduler with a guessed interval or batch size.
+
+SEO_RECONCILER_ENABLE_VALUES = ("true", "1", "yes", "on")
+SEO_RECONCILER_DISABLE_VALUES = ("false", "0", "no", "off")
+
+# Batch ceiling comes from the reconciler itself (reconcile() rejects > 1000 and the
+# documented operational cap is 200); kept as an explicit constant so the boundary is
+# testable and the message names it.
+SEO_RECONCILER_MIN_BATCH = 1
+SEO_RECONCILER_MAX_BATCH = 200
+SEO_RECONCILER_DEFAULT_INTERVAL = 300.0
+SEO_RECONCILER_DEFAULT_BATCH = 200
+
+
+class SEOReconcilerConfigError(ValueError):
+    """An SEO reconciler setting is unusable; the scheduler must not start."""
+
+
+def parse_seo_reconciler_enabled(raw):
+    """Return (enabled, note) for SEO_RECONCILER_ENABLED.
+
+    Unset or blank means enabled. Recognised true/false words are honoured. An
+    unrecognised value is enabled AND returns a warning note, because leaving version
+    migration switched off by a typo is the more damaging failure: it would silently
+    stop every future SEO_VERSION release from applying.
+    """
+    value = ("" if raw is None else str(raw)).strip().lower()
+    if value == "":
+        return True, None
+    if value in SEO_RECONCILER_ENABLE_VALUES:
+        return True, None
+    if value in SEO_RECONCILER_DISABLE_VALUES:
+        return False, None
+    return True, (
+        f"SEO_RECONCILER_ENABLED={raw!r} is not recognised; expected one of "
+        f"{SEO_RECONCILER_ENABLE_VALUES + SEO_RECONCILER_DISABLE_VALUES}. "
+        f"Defaulting to ENABLED."
+    )
+
+
+def _parse_positive_float(name, raw, default):
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise SEOReconcilerConfigError(
+            f"{name}={raw!r} is not a number; expected a value greater than 0."
+        ) from None
+    # ``float("inf")``/``float("nan")`` parse but are not a usable interval: an
+    # infinite delay never ticks and a NaN timeout is undefined. Reject both.
+    if not math.isfinite(value) or not (value > 0):
+        raise SEOReconcilerConfigError(
+            f"{name}={raw!r} must be a finite number greater than 0 (got {value})."
+        )
+    return value
+
+
+def _parse_bounded_int(name, raw, default, minimum, maximum):
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise SEOReconcilerConfigError(
+            f"{name}={raw!r} is not an integer; expected {minimum}..{maximum}."
+        ) from None
+    if not (minimum <= value <= maximum):
+        raise SEOReconcilerConfigError(
+            f"{name}={raw!r} is outside {minimum}..{maximum} (got {value})."
+        )
+    return value
+
+
+def seo_reconciler_settings(environ=None):
+    """Validated (enabled, interval, batch) from the environment.
+
+    Raises SEOReconcilerConfigError when a supplied value is unusable. Interval and
+    batch size are validated even when the scheduler is disabled, so a bad value is
+    reported at startup rather than at the moment someone re-enables the feature.
+    """
+    source = os.environ if environ is None else environ
+    enabled, note = parse_seo_reconciler_enabled(source.get("SEO_RECONCILER_ENABLED"))
+    interval = _parse_positive_float(
+        "SEO_RECONCILER_INTERVAL_SECONDS",
+        source.get("SEO_RECONCILER_INTERVAL_SECONDS"),
+        SEO_RECONCILER_DEFAULT_INTERVAL,
+    )
+    batch = _parse_bounded_int(
+        "SEO_RECONCILER_BATCH_SIZE",
+        source.get("SEO_RECONCILER_BATCH_SIZE"),
+        SEO_RECONCILER_DEFAULT_BATCH,
+        SEO_RECONCILER_MIN_BATCH,
+        SEO_RECONCILER_MAX_BATCH,
+    )
+    return enabled, interval, batch, note
+
+
+def _seo_reconciler_lifecycle():
+    """Return (lock, shutdown_event) for the scheduler, created on first use.
+
+    Both primitives are built lazily on the running loop rather than at import time,
+    so this module can be imported outside an event loop (as tests and some
+    deployment tooling do). Creation happens between two statements with no await,
+    so it cannot interleave with another coroutine.
+    """
+    global _seo_reconciler_lifecycle_lock, _seo_reconciler_shutdown
+    if _seo_reconciler_lifecycle_lock is None:
+        _seo_reconciler_lifecycle_lock = asyncio.Lock()
+    if _seo_reconciler_shutdown is None:
+        _seo_reconciler_shutdown = asyncio.Event()
+    return _seo_reconciler_lifecycle_lock, _seo_reconciler_shutdown
+
+
+async def _discard_seo_reconciler_scheduler(scheduler):
+    """Tear down a scheduler whose start() failed or was cancelled.
+
+    Note on ``shield``: ``asyncio.shield()`` does **not** make the inner coroutine
+    immune to cancellation. It only means that a cancellation of *this* coroutine is
+    not forwarded to the inner one -- the inner coroutine keeps running on the loop.
+    Two guarantees follow, and no more:
+
+      * if this coroutine is cancelled while the teardown is running, the teardown is
+        not interrupted; it continues to completion in the background;
+      * this coroutine returns (or raises) without waiting for that to happen, so a
+        caller can observe a cleared reference while the scheduler is still stopping.
+
+    In practice both callers cancel only through shutdown (see
+    ``stop_seo_reconciler_scheduler``), which awaits the scheduler's own ``stop()``
+    before returning, so the teardown is not left running past the lifecycle; this
+    helper makes no stronger promise than the one documented above.
+    """
+    global _seo_reconciler_scheduler
+    try:
+        await asyncio.shield(scheduler.stop())
+    except asyncio.CancelledError:
+        logger.warning(
+            "SEO reconciler scheduler cleanup interrupted by a second cancellation"
+        )
+    except Exception as e:
+        logger.warning(
+            "SEO reconciler scheduler cleanup failed: %s: %s", type(e).__name__, e
+        )
+    finally:
+        if _seo_reconciler_scheduler is scheduler:
+            _seo_reconciler_scheduler = None
+
+
+async def start_seo_reconciler_scheduler(delay_seconds: float = 8):
+    """Start the reconciler scheduler once per application lifecycle.
+
+    Runs as a tracked background task so shutdown can await or cancel it. Startup is
+    non-blocking: the 8 second delay happens first, so the server is already serving
+    requests before any of this runs.
+
+    Configuration is validated after the delay and before the scheduler is created,
+    so a bad value is reported by the startup task rather than at import time.
+
+    The stop path can never observe a half-initialised scheduler: the creation,
+    ``start()`` and the shutdown check all happen while holding the lifecycle lock,
+    and ``stop_seo_reconciler_scheduler()`` acquires that same lock before stopping.
+    """
+    global _seo_reconciler_scheduler
+    await asyncio.sleep(delay_seconds)
+
+    lock, shutdown = _seo_reconciler_lifecycle()
+    if shutdown.is_set():
+        logger.info("SEO reconciler scheduler not started: application is shutting down")
+        return
+
+    try:
+        from services.seo_refresh_reconciler import SEOReconcilerScheduler
+    except Exception as e:
+        logger.warning(f"SEO reconciler scheduler not started: {type(e).__name__}")
+        return
+
+    # Read the environment at the moment of starting, so an operator can still see the
+    # reason in the log even when the process booted with defaults.
+    try:
+        enabled, interval, batch, note = seo_reconciler_settings()
+    except SEOReconcilerConfigError as e:
+        logger.error(f"SEO reconciler scheduler NOT started: {e}")
+        return
+    if note:
+        logger.warning(note)
+    if not enabled:
+        logger.info("SEO reconciler scheduler disabled (SEO_RECONCILER_ENABLED)")
+        return
+    if db is None:
+        logger.warning("SEO reconciler scheduler not started: database not connected")
+        return
+
+    async with lock:
+        # Re-check under the lock: shutdown may have begun while this coroutine was
+        # waiting for it, and a cancelled sibling may already have created one.
+        if shutdown.is_set():
+            logger.info("SEO reconciler scheduler not started: application is shutting down")
+            return
+        if _seo_reconciler_scheduler is not None:
+            logger.info(
+                "SEO reconciler scheduler already started; not starting a second instance"
+            )
+            return
+
+        try:
+            scheduler = SEOReconcilerScheduler(db, interval=interval, batch_size=batch)
+        except Exception as e:
+            logger.error(f"SEO reconciler scheduler NOT started: {type(e).__name__}: {e}")
+            return
+
+        # Publish before awaiting start(): the reference is visible to shutdown the
+        # moment the object exists, so there is no window in which a live scheduler is
+        # unreachable. The lock is what prevents a concurrent stop() acting on it
+        # mid-initialisation.
+        _seo_reconciler_scheduler = scheduler
+        try:
+            await scheduler.start()
+        except asyncio.CancelledError:
+            # Shutdown cancelled this task while start() was still running. Tear down
+            # whatever was created, then let the cancellation propagate. The cleanup
+            # runs as a tracked task, and shutdown awaits it, so cancelling us again
+            # cannot abandon it.
+            logger.warning(
+                "SEO reconciler scheduler start cancelled during initialisation; cleaning up"
+            )
+            await _discard_seo_reconciler_scheduler(scheduler)
+            raise
+        except Exception as e:
+            await _discard_seo_reconciler_scheduler(scheduler)
+            logger.error(f"SEO reconciler scheduler NOT started: {type(e).__name__}: {e}")
+            return
+
+        logger.info(
+            "SEO reconciler scheduler running (interval=%ss, batch_size=%s)",
+            interval, batch,
+        )
+
+
 @app.on_event("startup")
 async def startup_db_client():
     """Initialize database connection on startup"""
@@ -15295,6 +15716,56 @@ async def startup_db_client():
     # Start integrity check in background
     asyncio.create_task(run_enterprise_integrity_check())
 
+    async def initialize_seo_refresh_queue_indexes():
+        """Create the SEO refresh queue indexes independently of the worker.
+
+        The partial unique index on ``dedupeKey`` is what makes queue deduplication a
+        database guarantee. It used to be created only inside ``SEORefreshWorker.start()``,
+        so a worker that failed to start left the queue with no unique index at all and
+        deduplication silently degraded to a race-prone find-then-insert.
+
+        This runs on every boot, whether or not the worker is enabled, and never
+        raises: a failure is logged and published through the admin health route. It
+        does not modify any job row -- existing duplicate open jobs are reported, not
+        cleaned up, because silently rewriting the queue could drop a real request.
+        """
+        global _seo_refresh_index_status
+        try:
+            from services.seo_refresh_queue import SEORefreshQueue
+            if db is None:
+                _seo_refresh_index_status = {
+                    "status": "failed", "error": "database not connected",
+                    "dedupeIndex": False, "conflictCount": 0, "conflicts": [],
+                }
+                logger.warning("SEO refresh queue indexes NOT created: database not connected")
+                return
+            # verify_indexes() is single-flight per database and is the same call the
+            # worker makes, so startup and worker startup cannot race and no job can be
+            # processed before the unique index is confirmed.
+            from services import seo_refresh_queue as _seoq
+            status = await _seoq.verify_indexes(db)
+            _seo_refresh_index_status = status
+            if status["status"] == "created":
+                logger.info("SEO refresh queue indexes ready (unique dedupe index present)")
+            elif status["status"] == "duplicates":
+                logger.error(
+                    "SEO refresh queue UNIQUE DEDUPE INDEX NOT CREATED: %s duplicate open "
+                    "dedupeKey group(s) already exist. Deduplication is NOT enforced by the "
+                    "database until they are resolved manually; no rows were modified. "
+                    "See GET /api/admin/seo/refresh-queue/health -> dedupeIndex.",
+                    status["conflictCount"],
+                )
+            else:
+                logger.error("SEO refresh queue indexes NOT created: %s", status["error"])
+        except Exception as e:
+            _seo_refresh_index_status = {
+                "status": "failed", "error": f"{type(e).__name__}: {e}",
+                "dedupeIndex": False, "conflictCount": 0, "conflicts": [],
+            }
+            logger.warning(f"SEO refresh queue indexes not created: {type(e).__name__}")
+
+    asyncio.create_task(initialize_seo_refresh_queue_indexes())
+
     async def start_seo_refresh_worker():
         """Persistent SEO refresh queue worker (one per process, never blocks startup)."""
         global _seo_refresh_worker
@@ -15309,24 +15780,26 @@ async def startup_db_client():
 
     asyncio.create_task(start_seo_refresh_worker())
 
-    # SEO reconciler scheduler: OFF unless SEO_RECONCILER_ENABLED=true (opt-in, bounded).
-    async def start_seo_reconciler_scheduler():
-        global _seo_reconciler_scheduler
-        await asyncio.sleep(8)
-        try:
-            from services.seo_refresh_reconciler import SEOReconcilerScheduler
-            enabled = os.getenv("SEO_RECONCILER_ENABLED", "false").strip().lower() == "true"
-            if not enabled:
-                logger.info("SEO reconciler scheduler disabled (SEO_RECONCILER_ENABLED not true)")
-                return
-            interval = float(os.getenv("SEO_RECONCILER_INTERVAL_SECONDS", "300"))
-            if _seo_reconciler_scheduler is None and db is not None:
-                _seo_reconciler_scheduler = SEOReconcilerScheduler(db, interval=interval)
-                await _seo_reconciler_scheduler.start()
-        except Exception as e:
-            logger.warning(f"SEO reconciler scheduler not started: {type(e).__name__}")
-
-    asyncio.create_task(start_seo_reconciler_scheduler())
+    # SEO reconciler scheduler: ON by default so releasing a new SEO_VERSION applies
+    # itself with no script and no manual database update. Set
+    # SEO_RECONCILER_ENABLED to false/0/no/off to switch it off entirely.
+    #
+    # Safety of running it by default:
+    #   * it never writes product documents - it only enqueues into the existing
+    #     seo_refresh_jobs queue, which the worker consumes with its own retry,
+    #     lease-recovery and deduplication rules;
+    #   * each tick is bounded (batch of 200, at most 500 enqueues) and resumes from
+    #     a durable cursor, so it cannot scan or enqueue the catalogue at once;
+    #   * it starts after a delay in a background task and never blocks startup;
+    #   * it does not read or influence product visibility in any way.
+    #
+    # Nothing is started here: this only schedules the delayed startup task, so
+    # startup stays non-blocking. The configuration is validated inside that task,
+    # after the 8 second delay and before the scheduler is created; a misconfigured
+    # value is logged and the scheduler is simply not created, so it is never started
+    # with a guessed interval or batch size.
+    global _seo_reconciler_start_task
+    _seo_reconciler_start_task = asyncio.create_task(start_seo_reconciler_scheduler())
     
     async def initialize_smart_search():
         """Initialize smart search cache in background"""
@@ -15374,6 +15847,11 @@ async def startup_db_client():
         # products indexes
         await safe_create_index(db.products, [("categoryId", 1)], "products_categoryId", background=True)
         await safe_create_index(db.products, [("slug", 1)], "products_slug", unique=True, sparse=True, background=True)
+        # Claim-generation fence (SEO worker). The queue reads the highest published fence
+        # before every claim to guarantee that a new claim outranks it; sparse because only
+        # products the SEO worker has touched carry the field, and descending because the
+        # read wants the maximum. Without this the floor read is a collection scan per claim.
+        await safe_create_index(db.products, [("seoClaimSeq", -1)], "products_seoClaimSeq_desc", sparse=True, background=True)
         await safe_create_index(db.products, [("name", "text")], "products_name_text", background=True)
         
         # users indexes - FIXED: Use partialFilterExpression for firebaseUid
@@ -15495,13 +15973,57 @@ async def startup_db_client():
     # Schedule cleanup task to run in background
     asyncio.create_task(cleanup_unverified_users_task())
 
+
+async def stop_seo_reconciler_scheduler():
+    """Cancel the delayed-start task, then stop the scheduler, then close the door.
+
+    Ordering is what makes this safe against startup:
+      1. The shutdown event is set FIRST, so a start() still sleeping, waiting for the
+         lifecycle lock, or about to create a scheduler gives up instead of producing
+         one that nobody will stop.
+      2. The tracked start task is cancelled and awaited, so its cancellation cleanup
+         (which stops any partially initialised scheduler) has fully run.
+      3. Only then is the lifecycle lock acquired and the scheduler stopped. Because
+         start() performs creation and start() itself under that same lock, the
+         scheduler stopped here is always either fully started or already gone --
+         never half-way through its own initialisation.
+
+    Safe to call repeatedly: a second call sets the same event, finds no task and no
+    scheduler, and returns.
+    """
+    global _seo_reconciler_scheduler, _seo_reconciler_start_task
+    lock, shutdown = _seo_reconciler_lifecycle()
+
+    # 1. Refuse any future start, including one currently waiting for the lock.
+    shutdown.set()
+
+    # 2. Cancel and await the tracked startup task.
+    task = _seo_reconciler_start_task
+    _seo_reconciler_start_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # never let a startup failure break shutdown
+            logger.warning(
+                "SEO reconciler start task raised during shutdown: %s", type(e).__name__
+            )
+
+    # 3. Stop whatever is left, now that no startup can be in flight.
+    async with lock:
+        scheduler = _seo_reconciler_scheduler
+        _seo_reconciler_scheduler = None
+        if scheduler is not None:
+            await scheduler.stop()
+
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     """Close database connection on shutdown"""
-    global client, db, mongo_connected, _seo_refresh_worker, _seo_reconciler_scheduler
-    if _seo_reconciler_scheduler is not None:
-        await _seo_reconciler_scheduler.stop()
-        _seo_reconciler_scheduler = None
+    global client, db, mongo_connected, _seo_refresh_worker
+    await stop_seo_reconciler_scheduler()
     if _seo_refresh_worker is not None:
         await _seo_refresh_worker.stop()
         _seo_refresh_worker = None

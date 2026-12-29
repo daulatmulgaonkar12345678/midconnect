@@ -1,8 +1,35 @@
 import { MetadataRoute } from 'next';
 
 import { SITE_URL } from '@/lib/siteUrl';
-import { assembleSitemapEntries, buildCategorySitemapRecords, CategoryCompletenessError, formatCategoryCompletenessReport } from '@/lib/sitemapUrls';
-const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BACKEND_URL || 'https://midconnect.onrender.com';
+import {
+  assembleSitemapEntries,
+  buildCategorySitemapRecords,
+  CategoryCompletenessError,
+  formatCategoryCompletenessReport,
+  resolveCategoryStrictMode,
+} from '@/lib/sitemapUrls';
+import { resolveBackendUrlForEnv } from '@/lib/backendUrl';
+
+// The backend is resolved ONCE, through the same call next.config.ts makes, so
+// the host this sitemap is generated from is the host /api/* is rewritten to.
+// One production check decides both the fallback (the deployed backend in
+// production, the local server otherwise) and whether a loopback value is
+// rejected, so the two consumers cannot disagree even with no backend
+// variable configured.
+//
+// Previously this file led with REACT_APP_BACKEND_URL and fell back to the
+// deployed backend, while the rewrite led with NEXT_PUBLIC_BACKEND_URL and
+// fell back to localhost: a category response that looked correct in a browser
+// could be stale or empty exactly where the sitemap was built.
+const RESOLVED_BACKEND = resolveBackendUrlForEnv(process.env);
+const API_URL = RESOLVED_BACKEND.url;
+// Names only — never a variable's value.
+console.log(
+  `[sitemap] backend resolved from ${RESOLVED_BACKEND.source} (${API_URL})` +
+    (RESOLVED_BACKEND.rejected.length
+      ? `; ignored: ${RESOLVED_BACKEND.rejected.map((r) => `${r.name} (${r.reason})`).join(', ')}`
+      : '')
+);
 
 // Route-level ISR: re-evaluate the sitemap hourly (matches the per-fetch
 // revalidate below). At revalidation time a failed fetch now throws — Next
@@ -10,6 +37,15 @@ const API_URL = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API
 // a failed fetch fails the build loudly. Either way a degraded API can never
 // silently produce a "successful" incomplete sitemap.
 export const revalidate = 3600;
+
+// Category data changes independently of products (a category gains its first
+// product, a slug is corrected, a category is added) and the sitemap is the
+// page that notices last. Its fetch therefore revalidates on a shorter window
+// than the rest of the sitemap data, so a regeneration reaches current
+// category data at most 5 minutes later instead of up to an hour. Products,
+// city pairs and intent pages keep their existing revalidate period
+// unchanged; nothing here disables caching or widens any other fetch.
+const CATEGORY_REVALIDATE_SECONDS = 300;
 
 // Cap city pages to top N cities (programmatic scale). Full 20-city coverage
 // per product. Backend endpoint generates all active products × TOP_CITIES.
@@ -53,11 +89,32 @@ const INTENT_ELIGIBILITY_FIELD = {
 // eligibility overflows) must never silently degrade the sitemap to its
 // static pages. The error is logged and rethrown so Next.js marks the
 // sitemap route as errored instead of publishing an incomplete one.
-async function fetchSitemapJson(url: string, label: string): Promise<unknown> {
+/**
+ * Describe a response shape for an error message without echoing its contents.
+ *
+ * A sitemap error is logged in build output and can be seen by anyone with
+ * access to the deployment log, so this reports only the shape (null, a type
+ * name, an array length, or the top-level keys) and never field values.
+ */
+function describeResponseShape(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return `an array of length ${value.length}`;
+  const type = typeof value;
+  if (type !== 'object') return type;
+  const keys = Object.keys(value as Record<string, unknown>);
+  if (keys.length === 0) return 'an object with no keys';
+  return `an object with keys [${keys.slice(0, 8).join(', ')}${keys.length > 8 ? ', …' : ''}]`;
+}
+
+async function fetchSitemapJson(
+  url: string,
+  label: string,
+  revalidate: number = 3600
+): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(url, {
-      next: { revalidate: 3600 },
+      next: { revalidate },
       signal: AbortSignal.timeout(5000),
     });
   } catch (error) {
@@ -121,24 +178,57 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     }));
 
   // --- Categories ---
-  const categoriesData = (await fetchSitemapJson(`${API_URL}/api/categories`, 'categories')) as
-    | Category[]
-    | { categories?: Category[] };
-  const categories: Category[] = Array.isArray(categoriesData)
-    ? categoriesData
-    : categoriesData.categories || [];
+  // The category response is validated at runtime, not asserted with a cast.
+  // The previous cast accepted ANY object and fell back to `[]` for anything
+  // without a `categories` array, so a backend returning null, {}, or
+  // {categories: "invalid"} produced an empty category list and an
+  // HTTP-200 sitemap with zero category URLs — the exact shape of the December
+  // 2026 incident, with no cause recorded. Only two shapes are accepted; every
+  // other shape fails the route with a message naming the problem.
+  const categoriesData: unknown = await fetchSitemapJson(
+    `${API_URL}/api/categories`,
+    'categories',
+    CATEGORY_REVALIDATE_SECONDS
+  );
+
+  let categories: Category[];
+  if (Array.isArray(categoriesData)) {
+    categories = categoriesData as Category[];
+  } else if (
+    categoriesData !== null &&
+    typeof categoriesData === 'object' &&
+    'categories' in categoriesData &&
+    Array.isArray((categoriesData as { categories?: unknown }).categories)
+  ) {
+    categories = (categoriesData as { categories: Category[] }).categories;
+  } else {
+    throw new Error(
+      '[sitemap] categories API returned an invalid response shape: expected an array of ' +
+        'categories or an object with a `categories` array, got ' +
+        `${describeResponseShape(categoriesData)} — refusing to emit an incomplete sitemap`
+    );
+  }
 
   // Batch 6 final remediation (owner correction 7): category sitemap entries
   // use ONLY persisted canonical slugs. No fallback slug is generated from the
-  // category name or id; that would not resolve on /categories/{slug}.
-  // Completeness is reported, not hidden: every excluded category is listed in
-  // one console.error, and SITEMAP_STRICT_CATEGORY_SLUGS=true fails the route.
+  // category name or id; that would not resolve on /categories/{slug}. The
+  // canonical slug is the backend's (it derives one at read time from the name
+  // when the document stores none — see backend/services/category_slug_service).
+  //
+  // Completeness is reported, never hidden: every finding is listed in one
+  // console.error, each tagged DEFECT or expected. Strict mode then fails the
+  // route on a genuine DEFECT only — a missing/invalid/duplicate slug or a
+  // possibly truncated source — so the zero-category-URL sitemap of December
+  // 2026 can no longer publish as a success. A category that legitimately has
+  // no products is excluded by the shared indexability rule and does not fail
+  // the build.
   const { records: categoryRecords, report: categoryReport } = buildCategorySitemapRecords(categories);
+  const strictCategories = resolveCategoryStrictMode(process.env);
   if (!categoryReport.complete) {
     console.error(formatCategoryCompletenessReport(categoryReport));
-    if (process.env.SITEMAP_STRICT_CATEGORY_SLUGS === 'true') {
-      throw new CategoryCompletenessError(categoryReport);
-    }
+  }
+  if (strictCategories && !categoryReport.complete) {
+    throw new CategoryCompletenessError(categoryReport);
   }
   categoryPages = categoryRecords.map((category) => ({
     url: `${SITE_URL}/categories/${category.slug}`,
@@ -147,7 +237,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     priority: 0.7,
   }));
 
-  console.log(`[sitemap] Categories added: ${categoryPages.length}/${categories.length}`);
+  // Explicit, greppable outcome line: the previous incident was invisible
+  // because a build log recorded 0 of 9 without anyone reading it.
+  console.log(
+    `[sitemap] Categories added: ${categoryPages.length}/${categories.length}` +
+      (categoryReport.complete ? ' (complete)' : ` (${categoryReport.defects.length} defect(s))`)
+  );
 
   // --- City pages (only valid pairs with active sellers, capped to top N cities) ---
   const cityData = (await fetchSitemapJson(

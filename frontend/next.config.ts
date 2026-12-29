@@ -1,5 +1,7 @@
 import type { NextConfig } from "next";
 
+import { resolveBackendUrlForEnv } from "./src/lib/backendUrl";
+
 const nextConfig: NextConfig = {
   // Enable React strict mode for better development experience
   reactStrictMode: true,
@@ -57,10 +59,16 @@ const nextConfig: NextConfig = {
   // API rewrites to proxy requests to the backend
   // This allows frontend to call /api/* without CORS issues
   async rewrites() {
-    // For Vercel deployment, use the production backend URL
-    // For local dev, use localhost
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || process.env.VITE_API_BASE_URL || 'http://localhost:8001';
-    
+    // Exactly the call the sitemap makes (src/app/sitemap.ts), so these
+    // rewrites and the generated sitemap always target the same host. The
+    // fallback and the loopback policy are derived inside the resolver from
+    // one production check: production falls back to the deployed backend and
+    // rejects loopback values, development falls back to the local server.
+    // (Before: this fell back to localhost while the sitemap fell back to the
+    // deployed backend, so a production build with no backend variable set had
+    // its sitemap and its own /api/* proxy pointing at different machines.)
+    const { url: backendUrl } = resolveBackendUrlForEnv(process.env);
+
     console.log('[Next.js Config] Using backend URL for rewrites:', backendUrl);
     
     return [

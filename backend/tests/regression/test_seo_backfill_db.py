@@ -67,9 +67,23 @@ async def _seed_mixed(db):
          "seoTitle": "Manual Title", "updatedAt": now, "seoFreshAt": now},
     ])
     seller_ok, seller_bad = ObjectId(), ObjectId()
+    # Every public seller-visibility condition (services/publication_eligibility
+    # .seller_visibility_gates); seller_bad differs only in its GST state.
+    public_seller_fields = {
+        "roles": ["seller"],
+        "sellerStatus": "active",
+        "status": "active",
+        "accountStatus": "active",
+        "isActive": True,
+        "deletedAt": None,
+        "isBanned": False,
+        "isSuspended": False,
+    }
     await db.users.insert_many([
-        {"_id": seller_ok, "gst": {"status": "verified", "verified": True}, "sellerStatus": "active"},
-        {"_id": seller_bad, "gst": {"status": "pending", "verified": False}},
+        {**public_seller_fields, "_id": seller_ok,
+         "gst": {"number": "27ABCDE1234F1Z5", "status": "verified", "verified": True}},
+        {**public_seller_fields, "_id": seller_bad,
+         "gst": {"number": "27ABCDE1234F1Z5", "status": "pending", "verified": False}},
     ])
     await db.sellerListings.insert_many([
         {"productId": ids["approved"], "sellerId": seller_ok, "status": "active", "isActive": True},

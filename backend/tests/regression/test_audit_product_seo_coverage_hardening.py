@@ -230,7 +230,21 @@ def test_existing_seller_with_unverified_gst_is_counted_as_unverified(audit):
 
 
 def test_verified_seller_is_neither_unverified_nor_missing(audit):
-    sellers = {"s1": {"_id": "s1", "sellerStatus": "active", "gst": {"verified": True}, "status": "active"}}
+    # Every public seller-eligibility condition true (services/publication_eligibility
+    # .seller_visibility_gates): the point of the test is that a genuinely eligible
+    # seller is classified neither "unverified" nor "missing".
+    sellers = {"s1": {
+        "_id": "s1",
+        "roles": ["seller"],
+        "gst": {"number": "27ABCDE1234F1Z5", "verified": True, "status": "verified"},
+        "status": "active",
+        "accountStatus": "active",
+        "isActive": True,
+        "deletedAt": None,
+        "isBanned": False,
+        "isSuspended": False,
+        "sellerStatus": "active",
+    }}
     r = _classify(audit, sellers)
     assert r["has_unverified_active_listing"] is False
     assert r["has_missing_seller_active_listing"] is False

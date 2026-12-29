@@ -1226,8 +1226,8 @@ def init_export_import_router(db, verify_token_func):
                         "seoManuallyEdited": False
                     }
                     result = await db.products.insert_one(product_doc)
-                    # SEO: queue only after the product is persisted. enqueue_for_product never raises;
-                    # if the queue fails the product stays PENDING and is not publicly visible.
+                    # SEO: queue only after the product is persisted. Queue failure must not
+                    # change catalogue visibility; SEO indexability is independent of visibility.
                     await enqueue_for_product(db, result.inserted_id, "import_product_created")
 
                     # Create seller listing
@@ -1239,6 +1239,7 @@ def init_export_import_router(db, verify_token_func):
                         "stock": int(float(row_data.get("Stock Quantity", 0) or 0)),
                         "lowStockAlert": int(float(row_data.get("Low Stock Alert", 10) or 10)),
                         "status": "active",
+                        "isActive": True,
                         "createdAt": now,
                         "updatedAt": now
                     }

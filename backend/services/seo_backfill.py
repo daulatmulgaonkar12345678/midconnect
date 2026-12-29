@@ -163,11 +163,18 @@ async def execute_batch(db, *, batch_size: int = 200, max_enqueue: int = 200) ->
     enqueued = 0
     last_handled = None
     capped = False
+    queue_unavailable = False
     for row in rows:
         if enqueued >= max_enqueue:
             capped = True
             break
-        await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "existing_product_backfill")
+        outcome = await queue.enqueue(q.ENTITY_PRODUCT, str(row["_id"]), "existing_product_backfill")
+        # Deferred = queue unavailable. Stop BEFORE this row so the backfill cursor
+        # cannot advance past a product that was never enqueued.
+        if isinstance(outcome, dict) and outcome.get("deferred"):
+            capped = True
+            queue_unavailable = True
+            break
         enqueued += 1
         last_handled = row["_id"]
 
@@ -179,6 +186,7 @@ async def execute_batch(db, *, batch_size: int = 200, max_enqueue: int = 200) ->
     report = {
         "mode": "execute-batch",
         "resumedFrom": str(after_id) if after_id else None,
+        "queueUnavailable": queue_unavailable,
         "enqueued": enqueued,
         "nextAfterId": str(next_after) if next_after else None,
         "done": next_after is None,

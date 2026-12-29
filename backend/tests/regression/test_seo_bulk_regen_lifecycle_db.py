@@ -190,8 +190,26 @@ def test_gst_revocation_still_blocks_publication_after_refresh():
         from services.publication_eligibility import publicly_listed_product_ids
 
         seller_id = ObjectId()
+        # Every public seller-eligibility condition true (services/publication_eligibility
+        # .seller_visibility_gates): the seller role, a non-empty GST number, verified
+        # GST, an active account and no governance block. sellerStatus is retained
+        # because it is the seller approval used elsewhere in this suite, even though
+        # the public gate does not read it. The GST number is clearly fictional.
         await db.users.insert_one({
-            "_id": seller_id, "gst": {"verified": True, "status": "verified"}, "status": "active", "sellerStatus": "active",
+            "_id": seller_id,
+            "roles": ["seller"],
+            "gst": {
+                "number": "27ABCDE1234F1Z5",
+                "verified": True,
+                "status": "verified",
+            },
+            "status": "active",
+            "accountStatus": "active",
+            "isActive": True,
+            "deletedAt": None,
+            "isBanned": False,
+            "isSuspended": False,
+            "sellerStatus": "active",
         })
         doc = _approved_product(cat_id)
         await db.products.insert_one(doc)
@@ -199,9 +217,11 @@ def test_gst_revocation_still_blocks_publication_after_refresh():
             "_id": ObjectId(), "productId": doc["_id"], "sellerId": seller_id,
             "status": "active", "isActive": True,
         })
-        # The category-version gate is fail closed: an unversioned category hides the
-        # product even after refresh. Version the category, then refresh and verify.
-        assert doc["_id"] not in await publicly_listed_product_ids(db)
+        # Precondition: this seller and listing are publicly eligible, so the product
+        # is already published. The category's SEO version is NOT a visibility
+        # condition (see publication_decision.listed_product_ids), so the refresh
+        # below must change the SEO content without changing this visibility.
+        assert doc["_id"] in await publicly_listed_product_ids(db)
         await db.categories.update_one({"_id": cat_id}, {"$set": {"seoVersion": 1}})
         await _bulk_enqueue(db, doc["_id"])
         await w.process_product_job(db, {"entityId": str(doc["_id"]), "sourceUpdatedAt": None})

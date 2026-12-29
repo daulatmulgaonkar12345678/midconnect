@@ -9,7 +9,7 @@ are real collections on the disposable DB.
 Verifies:
   - inserted product is seoValidationStatus=PENDING and seoManuallyEdited=False;
   - SEO enqueue happens after the product is persisted (job exists afterwards);
-  - a queue failure leaves the product persisted but NOT publicly visible;
+  - a queue failure leaves the product and eligible listing publicly visible;
   - a successful enqueue does not approve the product.
 """
 import asyncio
@@ -88,6 +88,10 @@ async def _seed_seller(db, seller_id):
         "roles": ["seller"],
         "isSeller": True,
         "accountType": "seller",
+        "status": "active",
+        "accountStatus": "active",
+        "isActive": True,
+        "deletedAt": None,
         "gst": {"number": "27AAAAA0000A1Z5", "status": "verified", "verified": True},
     })
 
@@ -137,9 +141,12 @@ def test_import_inserts_pending_unedited_product_and_enqueues_after_persist():
     _run(scenario())
 
 
-def test_queue_failure_leaves_product_persisted_and_not_public():
+def test_queue_failure_preserves_public_product_visibility():
     async def scenario():
-        from services.publication_eligibility import product_is_publicly_visible
+        from services.publication_eligibility import (
+            product_is_publicly_visible,
+            listing_is_publishable,
+        )
         client, db, iso = await _fresh_db("qf")
         try:
             seller_id = ObjectId()
@@ -153,7 +160,18 @@ def test_queue_failure_leaves_product_persisted_and_not_public():
             assert product is not None, "product must persist even when the queue fails"
             assert product["seoValidationStatus"] == "PENDING"
             assert product["seoManuallyEdited"] is False
-            assert product_is_publicly_visible(product) is False
+            assert product_is_publicly_visible(product) is True
+
+            listing = await db.sellerListings.find_one({
+                "productId": product["_id"],
+                "sellerId": seller_id,
+            })
+            assert listing is not None, "listing must persist despite SEO queue failure"
+            assert listing["status"] == "active"
+            assert listing["isActive"] is True
+
+            seller = await db.users.find_one({"_id": seller_id})
+            assert listing_is_publishable(listing, seller) is True
             assert await db.seo_refresh_jobs.count_documents({}) == 0
         finally:
             await client.drop_database(iso)
