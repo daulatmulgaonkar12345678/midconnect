@@ -46,34 +46,21 @@ export type InternalLinks = {
   intentCityPages?: InternalLinkItem[];
 };
 
-/** Cities used for the generated related-search fallback links. */
-export const RELATED_CITIES = [
-  'Mumbai',
-  'Delhi',
-  'Pune',
-  'Bangalore',
-  'Hyderabad',
-  'Chennai',
-  'Ahmedabad',
-  'Kolkata',
-];
-
-/** Intents used for the generated related-search fallback links. */
-export const RELATED_INTENTS = [
-  { key: 'price', label: 'Price' },
-  { key: 'suppliers', label: 'Suppliers' },
-  { key: 'buy', label: 'Buy' },
-];
-
 export type RelatedSearchLink = { href: string; label: string; key: string };
 
 /**
  * Build the "Related Searches" link list.
  *
- * Prefers the backend's real seller-backed `intentCityPages`; falls back to a
- * generated set for products without sellers so the page always carries
- * crawlable internal links. Identical logic to the previous client-only
- * implementation, so link targets and labels do not change.
+ * Every link here comes from the backend's own eligibility verdict
+ * (`intentCityPages`, produced by `services.city_eligibility_service`). There is
+ * deliberately NO generated fallback any more.
+ *
+ * The fallback used to emit 8 cities x (1 city link + 3 intents) for any product
+ * with no seller-backed pairs — i.e. `RELATED_CITIES` such as Mumbai/Delhi/Pune
+ * whether or not the product had a single eligible seller there. Each of those
+ * links 404s ("No sellers for this product in <city>"), so the product page told
+ * Googlebot to crawl a wall of dead URLs. An empty list is the honest answer:
+ * the section renders nothing rather than inventing supply.
  */
 export function buildRelatedSearchLinks(
   internalLinks: InternalLinks,
@@ -82,30 +69,9 @@ export function buildRelatedSearchLinks(
   toRelative: (url: string) => string = (url) => url,
 ): RelatedSearchLink[] {
   const intentCityPages = internalLinks.intentCityPages || [];
-  if (intentCityPages.length > 0) {
-    return intentCityPages.slice(0, 15).map((l) => ({
-      href: toRelative(l.url),
-      label: l.name,
-      key: `${l.intent}-${l.url}`,
-    }));
-  }
-  if (!productSlug) return [];
-
-  const links: RelatedSearchLink[] = [];
-  for (const city of RELATED_CITIES.slice(0, 5)) {
-    const citySlug = city.toLowerCase();
-    links.push({
-      href: `/products/${productSlug}/in/${citySlug}`,
-      label: `${productName} in ${city}`,
-      key: `city-${citySlug}`,
-    });
-    for (const intent of RELATED_INTENTS) {
-      links.push({
-        href: `/products/${productSlug}/${intent.key}/in/${citySlug}`,
-        label: `${productName} ${intent.label} in ${city}`,
-        key: `intent-${intent.key}-${citySlug}`,
-      });
-    }
-  }
-  return links;
+  return intentCityPages.slice(0, 15).map((l) => ({
+    href: toRelative(l.url),
+    label: l.name,
+    key: `${l.intent}-${l.url}`,
+  }));
 }

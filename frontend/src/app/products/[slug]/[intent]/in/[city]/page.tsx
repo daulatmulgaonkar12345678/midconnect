@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
+import { CityDataUnavailableError, fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
 import { notFound } from 'next/navigation';
 import { decideCityPageCanonical } from '@/lib/seoIndexability';
 import { canonicalSelfUrl } from '@/lib/siteUrl';
@@ -19,7 +19,16 @@ export async function generateMetadata({ params }: IntentCityPageProps): Promise
   const { slug, intent, city } = await params;
   if (!isValidIntent(intent)) return { title: 'Not Found | UdyogConnect', robots: { index: false, follow: false } };
 
-  const data = await fetchCityData(slug, city, intent);
+  let data;
+  try {
+    data = await fetchCityData(slug, city, intent);
+  } catch (error) {
+    // Backend failure, not a missing page: see the city route for the reasoning.
+    if (error instanceof CityDataUnavailableError) {
+      return { title: 'Unavailable | UdyogConnect', robots: { index: false, follow: false } };
+    }
+    throw error;
+  }
   if (!data) return { title: 'Product Not Found | UdyogConnect', robots: { index: false, follow: false } };
 
   // P4 (2026-12-19): the "future extension" named in the old comment is now
@@ -62,9 +71,10 @@ export default async function IntentCityProductPage({ params }: IntentCityPagePr
   const { slug, intent, city } = await params;
   if (!isValidIntent(intent)) notFound();
 
+  // A CityDataUnavailableError propagates (HTTP 500, nothing cached); only a
+  // genuine backend 404 becomes notFound(). B4: a product-city pair without
+  // eligible supply is a real 404, not a soft-404 rendered with HTTP 200.
   const data = await fetchCityData(slug, city, intent);
-  // B4: a product-city pair without eligible supply is a real 404, not a
-  // soft-404 rendered with HTTP 200.
   if (!data) notFound();
   return renderCityPage(data, slug, city, intent);
 }

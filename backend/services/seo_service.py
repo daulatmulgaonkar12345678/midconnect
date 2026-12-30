@@ -1411,7 +1411,8 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
         category_slug: str = None,
         similar_products: List[Dict] = None,
         available_cities: List[str] = None,
-        product_slug: str = None
+        product_slug: str = None,
+        city_intent_eligibility: Dict[str, Dict[str, bool]] = None,
     ) -> Dict[str, Any]:
         """
         Generate internal links for SEO.
@@ -1469,17 +1470,47 @@ Looking for the most cost-effective {clean_name} options in {region}? Here is ho
                     "url": f"{cls.SITE_URL}/products?city={city_slug}"
                 })
 
-        # Intent+City pages — programmatic internal linking for top 3 cities × 5 intents.
-        # Surface up to 15 per product (enough for Googlebot crawl, not enough to spam).
-        if available_cities and product_slug:
+        # Intent+City pages — programmatic internal linking, at most 15 per product.
+        #
+        # An intent link may only be emitted when that intent's OWN requirement is
+        # satisfied for that city. ``suppliers`` needs two distinct eligible
+        # sellers and ``price`` needs a numeric price anchor, so linking them for a
+        # single-seller or unpriced city produced URLs whose endpoint answered
+        # "No sellers for this product in <city>". The per-intent verdict comes from
+        # ``services.city_eligibility_service`` (the sitemap's rule, not a new one)
+        # and is passed in as ``city_intent_eligibility``, keyed by lowercased city.
+        # Three distinct inputs with three distinct outcomes. ``None`` and ``{}``
+        # must NOT be collapsed together: ``(city_intent_eligibility or {})`` did
+        # exactly that, so an empty map -- which means "verdicts were required but
+        # none could be computed" -- silently fell through to emitting every
+        # intent, re-creating the very defect this map exists to prevent.
+        #
+        #   ``None``  caller supplied no verdicts at all (legacy dry-run/backfill
+        #             callers): the previous city-only behaviour is preserved.
+        #   ``{}``    verdicts were required and none could be computed (the
+        #             eligibility aggregation failed): emit NO intent link, because
+        #             every one of them would be an unverified claim. City links
+        #             above are unaffected -- they come from ``available_cities``.
+        #   populated only the intents explicitly marked True for that city are
+        #             emitted, and a city absent from the map gets none.
+        if available_cities and product_slug and city_intent_eligibility != {}:
+            emitted = 0
             for city in available_cities[:3]:
                 city_slug = re.sub(r'[^a-z0-9]+', '-', city.lower()).strip('-')
-                for intent in SUPPORTED_INTENTS:
+                if city_intent_eligibility is None:
+                    allowed = SUPPORTED_INTENTS
+                else:
+                    verdicts = city_intent_eligibility.get(city.strip().lower()) or {}
+                    allowed = [i for i in SUPPORTED_INTENTS if verdicts.get(i) is True]
+                for intent in allowed:
+                    if emitted >= 15:
+                        break
                     links["intentCityPages"].append({
                         "name": f"{intent.title()} {product_name} in {city}",
                         "intent": intent,
                         "url": f"{cls.SITE_URL}/products/{product_slug}/{intent}/in/{city_slug}"
                     })
+                    emitted += 1
 
         return links
     

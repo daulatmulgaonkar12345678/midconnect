@@ -201,17 +201,6 @@ interface InternalLinksProps {
   productSlug?: string;
 }
 
-// Top cities for the "Related Searches" internal-links block. Mirrors backend
-// TOP_CITIES so new products get crawlable internal links even without sellers.
-const RELATED_CITIES = ['Mumbai', 'Delhi', 'Bangalore', 'Pune', 'Hyderabad'];
-const RELATED_INTENTS: Array<{ key: string; label: string }> = [
-  { key: 'price', label: 'Price' },
-  { key: 'suppliers', label: 'Suppliers' },
-  { key: 'buy', label: 'Buy' },
-  { key: 'wholesale', label: 'Wholesale' },
-  { key: 'cheap', label: 'Cheap' },
-];
-
 export function InternalLinksSection({ internalLinks, productName, productSlug }: InternalLinksProps) {
   if (!internalLinks) return null;
 
@@ -223,9 +212,12 @@ export function InternalLinksSection({ internalLinks, productName, productSlug }
     return null;
   }
 
-  // Build "Related Searches" links. Prefer backend-provided intentCityPages (real
-  // seller-backed combos) and fall back to a generated set so NEW products without
-  // sellers still get crawlable internal links on day 1.
+  // Build "Related Searches" links from the backend's eligibility verdict ONLY.
+  // The generated fallback (5 fixed cities × 3 intents) that used to run when a
+  // product had no seller-backed pairs has been removed: it fabricated city URLs
+  // that the city endpoint answers with 404 ("No sellers for this product in
+  // <city>"), so the product page linked crawlers to dead pages. No supply now
+  // means no links, which is the honest state.
   type RelatedLink = { href: string; label: string; key: string };
   let relatedSearches: RelatedLink[] = [];
 
@@ -235,27 +227,6 @@ export function InternalLinksSection({ internalLinks, productName, productSlug }
       label: l.name,
       key: `${l.intent}-${l.url}`,
     }));
-  } else if (productSlug) {
-    // Fallback: 5 cities × 3 key intents = 15 crawlable related links
-    const cities = RELATED_CITIES.slice(0, 5);
-    const intents = RELATED_INTENTS.slice(0, 3);
-    for (const city of cities) {
-      const citySlug = city.toLowerCase();
-      // Plain city link
-      relatedSearches.push({
-        href: `/products/${productSlug}/in/${citySlug}`,
-        label: `${productName} in ${city}`,
-        key: `city-${citySlug}`,
-      });
-      // Intent+city links
-      for (const intent of intents) {
-        relatedSearches.push({
-          href: `/products/${productSlug}/${intent.key}/in/${citySlug}`,
-          label: `${productName} ${intent.label} in ${city}`,
-          key: `intent-${intent.key}-${citySlug}`,
-        });
-      }
-    }
   }
 
   // Dedupe by href to guarantee no duplicate anchors

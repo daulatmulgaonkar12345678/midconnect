@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
-import { fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
+import { CityDataUnavailableError, fetchCityData, renderCityPage } from '@/lib/cityPageRenderer';
 import { decideCityPageCanonical } from '@/lib/seoIndexability';
 import { canonicalSelfUrl } from '@/lib/siteUrl';
 
@@ -10,7 +10,18 @@ interface CityPageProps {
 
 export async function generateMetadata({ params }: CityPageProps): Promise<Metadata> {
   const { slug, city } = await params;
-  const data = await fetchCityData(slug, city);
+  let data;
+  try {
+    data = await fetchCityData(slug, city);
+  } catch (error) {
+    // Backend failure, not a missing page: publish nothing indexable and let the
+    // page body decide the HTTP status. Swallowing this into the "Product Not
+    // Found" metadata below would describe an outage as a deleted page.
+    if (error instanceof CityDataUnavailableError) {
+      return { title: 'Unavailable | UdyogConnect', robots: { index: false, follow: false } };
+    }
+    throw error;
+  }
   if (!data) return { title: 'Product Not Found | UdyogConnect', robots: { index: false, follow: false } };
 
   // P4 (2026-12-19): canonical and indexability come from ONE decision.
@@ -52,9 +63,11 @@ export async function generateMetadata({ params }: CityPageProps): Promise<Metad
 
 export default async function CityProductPage({ params }: CityPageProps) {
   const { slug, city } = await params;
+  // A CityDataUnavailableError deliberately propagates: the page is unknown, so
+  // Next returns 500 and caches nothing. Only a genuine backend 404 (null) is a
+  // 404 here. B4: a product-city pair without eligible supply is a real 404, not
+  // a soft-404 rendered with HTTP 200.
   const data = await fetchCityData(slug, city);
-  // B4: a product-city pair without eligible supply is a real 404, not a
-  // soft-404 rendered with HTTP 200.
   if (!data) notFound();
   return renderCityPage(data, slug, city, undefined);
 }
