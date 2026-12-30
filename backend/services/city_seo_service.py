@@ -20,6 +20,11 @@ from bson import ObjectId
 
 from services.seller_city import normalize_city as canonical_city, seller_city_expr
 from services.publication_eligibility import publishable_seller_match
+from services.city_eligibility_service import (
+    city_intent_eligibility,
+    eligible_cities_for_product,
+    valid_price_values,
+)
 
 logger = logging.getLogger("city_seo_service")
 
@@ -204,14 +209,25 @@ class CitySEOService:
             if "sellerId" in s:
                 s["sellerId"] = str(s["sellerId"])
         
-        # Calculate price stats
+        # Price stats under the sitemap's rule, NOT a looser local one.
+        #
+        # The previous version read ``pricePerUnit or price`` and accepted any
+        # truthy value, then called float() on it. That diverged from the sitemap
+        # (``hasValidPrice``) in three ways, each of which let a page claim a
+        # price for a city the sitemap calls price-ineligible:
+        #   * the legacy ``price`` field was used as a fallback, which the sitemap
+        #     never reads;
+        #   * a string such as "1.5" counted, although its stored BSON type is
+        #     ``string`` and not numeric;
+        #   * a non-positive number counted (only falsy values were skipped), so
+        #     0 or -5 set min_price and turned `indexEligible` on.
+        # ``valid_price_values`` is the single definition of "a price that counts",
+        # shared with the eligibility aggregation, so the displayed prices, the
+        # ``priceEligible`` flag and ``indexEligible`` cannot disagree.
         prices = []
         for s in sellers:
-            for tier in s.get("pricingTiers", []):
-                price = tier.get("pricePerUnit") or tier.get("price")
-                if price:
-                    prices.append(float(price))
-        
+            prices.extend(valid_price_values(s.get("pricingTiers")))
+
         min_price = min(prices) if prices else None
         max_price = max(prices) if prices else None
 
@@ -223,11 +239,33 @@ class CitySEOService:
         # Reuses seo_service wherever possible — no new architecture.
         from services.seo_service import (
             seo_service, SEOService, SUPPORTED_INTENTS, get_template_type,
-            TOP_CITIES, get_city_local_data,
+            get_city_local_data,
         )
 
         normalized_intent = intent.lower() if intent and intent.lower() in SUPPORTED_INTENTS else None
         template_type = get_template_type(product_slug, city, normalized_intent)
+
+        # --- Intent verdicts for this city ------------------------------------
+        # Per-intent eligibility decides which SIBLING links this page may emit.
+        # It deliberately does NOT decide whether the page exists: a city with
+        # supply serves every intent variant at HTTP 200 and merely marks the
+        # ones it cannot support as `indexEligible: false` (P4: indexability is
+        # advisory and never changes visibility, HTTP status or usability). Only
+        # a city with no eligible supply at all 404s, above.
+        #
+        # ``INTENT_ELIGIBILITY_FLAG`` is the intent definition the sitemap
+        # already enforces (frontend INTENT_ELIGIBILITY_FIELD), reused rather
+        # than restated: price needs a numeric anchor, suppliers needs two
+        # distinct eligible sellers, buy/wholesale/cheap have no requirement and
+        # are therefore never advertised as links.
+        pair = await city_intent_eligibility(
+            self.db, product["_id"], city, intents=list(SUPPORTED_INTENTS)
+        )
+
+        # Seller-backed neighbour cities for the internal-link block, from the SAME
+        # aggregation. Replaces the old TOP_CITIES scan, which linked cities this
+        # product has no eligible seller in (their endpoints answered 404).
+        neighbour_cities = await eligible_cities_for_product(self.db, product["_id"])
 
         # City-aware, intent-aware title (55-65 chars)
         seo_title = seo_service.generate_seo_title(
@@ -343,8 +381,19 @@ class CitySEOService:
             )
             seo_content += signal_block
 
-        # Other-Cities internal-link block (4-5 hand-picked top cities, excluding current)
-        other_cities = [c for c in TOP_CITIES if c != city_slug][:5]
+        # Other-Cities internal-link block: ONLY cities with eligible supply for
+        # this product. There is deliberately no top-city fallback: a city link
+        # that is not backed by an eligible seller is a link to a 404.
+        #
+        # Every eligible neighbour is included, not just the alphabetically
+        # convenient ones: restricting to TOP_CITIES silently dropped a city that
+        # does have eligible supply (e.g. a tier-2 city), so the page linked fewer
+        # cities than the endpoint would serve. Eligibility is the ONLY filter;
+        # the current city is excluded and the block stays capped at five.
+        other_cities = [
+            row["city"] for row in neighbour_cities
+            if row["city"] != normalized_city
+        ][:5]
 
         # Build JSON-LD schemas for city page
         city_json_ld = self._build_city_json_ld(
@@ -400,7 +449,8 @@ class CitySEOService:
                 "categoryPage": f"{self.SITE_URL}/categories/{product.get('categoryName', '').lower().replace(' ', '-')}" if product.get("categoryName") else None,
                 "relatedIntents": [
                     {"intent": i, "url": f"{self.SITE_URL}/products/{product_slug}/{i}/in/{city_slug}"}
-                    for i in SUPPORTED_INTENTS if i != normalized_intent
+                    for i in SUPPORTED_INTENTS
+                    if i != normalized_intent and pair["intents"].get(i)
                 ],
                 "otherCities": [
                     {

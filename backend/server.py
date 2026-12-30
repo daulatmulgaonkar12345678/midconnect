@@ -6229,6 +6229,29 @@ async def get_product_seo_data(product_identifier: str):
         product_name, category_name, seller_count, min_price
     )
     
+    # Per-city intent verdicts, from the canonical eligibility rule. Intent+city
+    # links are emitted only where the intent's own requirement holds, so the page
+    # cannot advertise a URL its own endpoint answers with 404.
+    city_intent_map: dict = {}
+    if available_cities:
+        try:
+            from services.city_eligibility_service import eligible_cities_for_product
+            from services.seo_service import SUPPORTED_INTENTS as _INTENTS
+            city_intent_map = {
+                row["city"]: row["intents"]
+                for row in await eligible_cities_for_product(
+                    db, product_oid, intents=list(_INTENTS)
+                )
+            }
+        except Exception:
+            # Never break the product page for an internal-link detail. An EMPTY
+            # map is deliberate here and is NOT the same as None: it means
+            # "verdicts were required but none could be computed", so the helper
+            # emits no intent link at all rather than an unverified one. City
+            # links are unaffected -- they come from ``available_cities``.
+            logger.warning("intent eligibility unavailable for %s", product_slug, exc_info=True)
+            city_intent_map = {}
+
     # Generate internal links (with programmatic intent+city pages)
     internal_links = seo_service.generate_internal_links(
         str(product_oid),
@@ -6239,6 +6262,7 @@ async def get_product_seo_data(product_identifier: str):
         similar_products,
         available_cities,
         product_slug=product_slug,
+        city_intent_eligibility=city_intent_map,
     )
     
     seo_response = {
@@ -14877,20 +14901,16 @@ async def admin_bulk_regenerate_seo(
             min_price = stats.get("minPrice")
             max_price = stats.get("maxPrice")
 
-            # Available cities
-            cities_agg = await db.sellerListings.aggregate([
-                {"$match": {"productId": product_id, "status": "active", "isActive": True}},
-                {"$lookup": {
-                    "from": "users", "localField": "sellerId",
-                    "foreignField": "_id", "as": "seller"
-                }},
-                {"$unwind": "$seller"},
-                {"$match": publishable_seller_match("seller")},
-                {"$group": {"_id": {"$ifNull": ["$seller.profile.city", None]}}},
-                {"$match": {"_id": {"$ne": None}}},
-                {"$limit": 20}
-            ]).to_list(20)
-            available_cities = [c["_id"].title() for c in cities_agg if c.get("_id")]
+            # Available cities — the canonical eligibility source, so the stored
+            # copy can only name cities with eligible supply. The previous version
+            # read ``seller.profile.city`` directly (ignoring the legacy top-level
+            # fallback and the canonical normalisation), so a seller whose city
+            # lives in ``users.city`` was dropped here while the city endpoint and
+            # the sitemap still served them.
+            from services.city_eligibility_service import eligible_cities_for_product
+            eligible_city_rows = await eligible_cities_for_product(db, product_id)
+            eligible_city_rows = eligible_city_rows[:20]
+            available_cities = [row["city"].title() for row in eligible_city_rows]
 
             # Remove own slug from uniqueness set so we don't append "-1"
             own_slug = product.get("slug")
@@ -14911,6 +14931,11 @@ async def admin_bulk_regenerate_seo(
                 seller_count, available_cities,
                 min_price=min_price, max_price=max_price
             )
+            # Intent+city verdicts for the same cities, from the same aggregation.
+            # Kept for callers that render internal links from the stored copy.
+            city_intent_map = {
+                row["city"]: row["intents"] for row in eligible_city_rows
+            }
 
             if not dry_run:
                 # Queue-only: this endpoint never writes SEO text, slug or validation

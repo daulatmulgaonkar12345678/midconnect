@@ -10,19 +10,69 @@ import { SITE_URL, toRelativeUrl } from './siteUrl';
 
 const API = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BACKEND_URL || '';
 
+/**
+ * A failure that is NOT "this page does not exist".
+ *
+ * The two outcomes must stay distinguishable end to end:
+ *
+ *   * the backend answered 404  -> the product-city (or product-intent-city)
+ *     combination has no eligible supply. That is a real, stable answer, so the
+ *     route calls `notFound()` and the page may be cached as absent.
+ *   * anything else went wrong (5xx, timeout, DNS, malformed JSON) -> we do NOT
+ *     know whether the page should exist.
+ *
+ * Previously every failure returned `null`, so a backend outage rendered as
+ * "Product Not Found" with HTTP 404 — the same response as a genuinely absent
+ * page. Search engines reconcile that with the sitemap by dropping the URL, and
+ * returning visitors get a lie. Callers must treat this error as transient:
+ * rethrow it (so Next serves a 500 and caches nothing) instead of 404ing.
+ */
+export class CityDataUnavailableError extends Error {
+  readonly status: number | null;
+
+  constructor(message: string, status: number | null) {
+    super(message);
+    this.name = 'CityDataUnavailableError';
+    this.status = status;
+  }
+}
+
 export async function fetchCityData(slug: string, city: string, intent?: string) {
+  const q = intent ? `?intent=${encodeURIComponent(intent)}` : '';
+  // Tagged so the backend's targeted revalidation (productSlug:<slug>) purges
+  // this product's city data without touching other products.
+  const tags = [buildCacheTag('productSlug', slug)].filter((t): t is string => t !== null);
+
+  let res: Response;
   try {
-    const q = intent ? `?intent=${encodeURIComponent(intent)}` : '';
-    // Tagged so the backend's targeted revalidation (productSlug:<slug>) purges
-    // this product's city data without touching other products.
-    const tags = [buildCacheTag('productSlug', slug)].filter((t): t is string => t !== null);
-    const res = await fetch(`${API}/api/products/${slug}/city/${city}${q}`, {
+    res = await fetch(`${API}/api/products/${slug}/city/${city}${q}`, {
       next: { revalidate: 3600, tags },
     });
-    if (!res.ok) return null;
+  } catch (error) {
+    throw new CityDataUnavailableError(
+      `city data request failed for ${slug}/${city}: ${(error as Error)?.message ?? 'network error'}`,
+      null,
+    );
+  }
+
+  // A genuine 404 is the backend's canonical "this combination has no supply".
+  if (res.status === 404) return null;
+
+  if (!res.ok) {
+    // 5xx and any other non-2xx that is not 404: existence unknown, not absent.
+    throw new CityDataUnavailableError(
+      `city data request returned ${res.status} for ${slug}/${city}`,
+      res.status,
+    );
+  }
+
+  try {
     return await res.json();
-  } catch {
-    return null;
+  } catch (error) {
+    throw new CityDataUnavailableError(
+      `city data response was not valid JSON for ${slug}/${city}: ${(error as Error)?.message ?? 'parse error'}`,
+      res.status,
+    );
   }
 }
 

@@ -27,6 +27,7 @@
     "../../src/app/tools/plate-weight-calculator/page.tsx",
     "../../src/app/tools/round-bar-weight-calculator/page.tsx",
     "../../src/app/tools/steel-weight-calculator/page.tsx",
+    "../../src/lib/productSeoContent.ts",
     "../../src/lib/siteUrl.ts",
     "../../src/lib/sitemapUrls.ts",
     "../../src/lib/backendUrl.ts",
