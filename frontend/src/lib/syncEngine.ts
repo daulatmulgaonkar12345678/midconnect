@@ -17,8 +17,19 @@ import {
   getPendingCount,
   OfflineItem,
 } from './offlineStore';
+import { resolveApiBaseUrl } from './backendUrl';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || '';
+// Same resolver as the API client, so the offline queue replays against the
+// backend the rest of the app uses ('' = same-origin /api/* proxy).
+const API_URL = resolveApiBaseUrl(
+  {
+    NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
+    NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
+    NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
+    NODE_ENV: process.env.NODE_ENV,
+  },
+  typeof window === 'undefined' ? null : window.location.hostname
+).url;
 
 function parseErrorDetail(body: Record<string, unknown>, status: number): string {
   const detail = body.detail;

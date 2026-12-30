@@ -15,6 +15,7 @@
  */
 
 import { ApiError, ApiResponse } from '@/types/api';
+import { resolveApiBaseUrl } from './backendUrl';
 import type {
   Category,
   Product,
@@ -86,46 +87,49 @@ export type {
   TechnicalSpec,
 };
 
-// API Configuration - uses environment variable with fallback for Vercel
-const getApiUrl = (): string => {
-  // ENTERPRISE FIX: Support multiple environment variable names for backwards compatibility
-  // Priority: NEXT_PUBLIC_API_URL > NEXT_PUBLIC_API_BASE_URL > NEXT_PUBLIC_BACKEND_URL
-  const apiUrl = 
-    process.env.NEXT_PUBLIC_API_URL ||
-    process.env.NEXT_PUBLIC_API_BASE_URL ||  // Legacy fallback
-    process.env.NEXT_PUBLIC_BACKEND_URL;
-  
-  if (apiUrl && apiUrl.startsWith('http')) {
-    return apiUrl;
-  }
-  
-  // Production domain fallback for udyogconnect.in
-  if (typeof window !== 'undefined') {
-    const hostname = window.location.hostname;
-    
-    // Production domains - use Render backend
-    if (hostname === 'udyogconnect.in' || hostname === 'www.udyogconnect.in') {
-      return 'https://midconnect.onrender.com';
-    }
-    
-    // Vercel preview deployments
-    if (hostname.includes('vercel.app') || hostname.includes('midconnect')) {
-      return 'https://midconnect.onrender.com';
-    }
-  }
-  
-  // Local development - use relative URLs (will be proxied by Next.js)
-  return '';
+// API Configuration - ONE source of truth: src/lib/backendUrl.ts
+//
+// This module used to carry its own resolver (`getApiUrl`) with a different
+// variable priority (NEXT_PUBLIC_API_URL > NEXT_PUBLIC_API_BASE_URL >
+// NEXT_PUBLIC_BACKEND_URL), a different fallback per hostname, and no loopback
+// rejection. next.config.ts and src/app/sitemap.ts already resolved through
+// src/lib/backendUrl.ts, so the site could rewrite /api/* to one backend while
+// this client called another - and a production build could hand the browser a
+// localhost base. There is now one resolver: resolveApiBaseUrl().
+//
+// The names are listed explicitly rather than passing `process.env` straight
+// through, because Next only inlines statically written
+// `process.env.NEXT_PUBLIC_*` references into the browser bundle; a dynamic
+// `env[name]` lookup would read undefined there. In the browser only the
+// NEXT_PUBLIC_* values and NODE_ENV exist; the legacy server-only names are
+// read on the server, where they are real.
+const API_ENV = {
+  NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
+  NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
+  NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
+  REACT_APP_BACKEND_URL: process.env.REACT_APP_BACKEND_URL,
+  VITE_API_BASE_URL: process.env.VITE_API_BASE_URL,
+  VERCEL_ENV: process.env.VERCEL_ENV,
+  NODE_ENV: process.env.NODE_ENV,
 };
 
-const API_URL = getApiUrl();
+const API_BASE = resolveApiBaseUrl(
+  API_ENV,
+  typeof window === 'undefined' ? null : window.location.hostname
+);
 
-// Log API URL configuration for debugging (only in browser)
+/**
+ * Absolute origin, or '' in a browser where the request goes to this site's own
+ * origin and the /api/* rewrite forwards it to the same backend resolved here.
+ * Server-side rendering always gets an absolute origin.
+ */
+const API_URL = API_BASE.url;
+
+// Names only - never a variable's value.
 if (typeof window !== 'undefined') {
-  console.log('[API Config] API_URL:', API_URL || '(relative/proxy)');
-  if (!API_URL && !window.location.hostname.includes('localhost')) {
-    console.warn('[API Config] No API URL configured - using domain fallback or proxy');
-  }
+  console.log(
+    `[API Config] API_URL: ${API_URL || '(same-origin /api proxy)'} (source: ${API_BASE.source})`
+  );
 }
 
 const DEFAULT_TIMEOUT = 30000; // 30 seconds
@@ -257,7 +261,11 @@ async function fetchAPI<T = unknown>(
     ...fetchOptions 
   } = options;
   
-  if (!API_URL) {
+  // '' is a valid base in a browser: it means this site's own origin, which
+  // the /api/* rewrite proxies to the backend. Any other runtime has no
+  // document to resolve a relative URL against, so an empty base there is a
+  // real configuration error and must stay loud instead of being suppressed.
+  if (!API_URL && typeof window === 'undefined') {
     throw new ApiError('API URL not configured', 500, 'CONFIG_ERROR');
   }
 

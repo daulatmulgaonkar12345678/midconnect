@@ -18,6 +18,8 @@
 // requests (GET /api/products/{slug}/seo). Nothing here fabricates content:
 // consumers render payload fields verbatim and only when present.
 
+import { resolveBackendUrlForEnv } from './backendUrl';
+
 export type ProductSeoPayload = {
   productName?: string;
   seoTitle?: string;
@@ -71,11 +73,13 @@ export async function fetchProductSeoPayload(
   // island can perform its legacy redirect.
   if (isObjectId(slug)) return { payload: null, notFound: false };
 
-  const API_URL =
-    process.env.REACT_APP_BACKEND_URL ||
-    process.env.NEXT_PUBLIC_API_URL ||
-    process.env.NEXT_PUBLIC_BACKEND_URL ||
-    '';
+  // This module runs on the server only, so the origin must be absolute, and
+  // it resolves through the same module next.config.ts and the sitemap use.
+  // The old `|| ''` fallback produced the relative path '/api/...', which the
+  // server cannot fetch ("Failed to parse URL"); the caller swallows that
+  // error, so the SEO hero and JSON-LD silently vanished from every product
+  // page in a build with no backend variable set.
+  const API_URL = resolveBackendUrlForEnv(process.env).url;
 
   try {
     const response = await fetch(`${API_URL}/api/products/${slug}/seo`, {
