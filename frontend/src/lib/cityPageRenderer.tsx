@@ -6,9 +6,15 @@
  */
 
 import { buildCacheTag } from './cacheTags';
+import { resolveBackendUrlForEnv } from './backendUrl';
 import { SITE_URL, toRelativeUrl } from './siteUrl';
 
-const API = process.env.REACT_APP_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_BACKEND_URL || '';
+// Server-side (SSR) data source for city and intent+city pages, resolved
+// through the same module next.config.ts and the sitemap use. The origin must
+// be absolute: the previous fallback was '', and a relative fetch on the server
+// throws, so every city page raised CityDataUnavailableError (HTTP 500) in a
+// build with no backend variable set.
+const API = resolveBackendUrlForEnv(process.env).url;
 
 /**
  * A failure that is NOT "this page does not exist".

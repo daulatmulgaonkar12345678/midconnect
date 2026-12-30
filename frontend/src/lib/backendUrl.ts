@@ -30,6 +30,15 @@
 // a fallback themselves. resolveBackendUrl() stays exported for tests that
 // need to exercise one specific fallback.
 //
+// 2026-12-30: src/lib/api.ts joined these consumers. It carried a SECOND
+// resolver (getApiUrl) with its own priority order, its own per-hostname
+// fallbacks and no loopback rejection, so the browser could call a different
+// backend than the rewrite and the sitemap used, and a production build could
+// hand it a localhost base. The API client now resolves through
+// resolveApiBaseUrl() below, which differs from resolveBackendUrlForEnv() in
+// exactly one respect: in a browser, "the local backend" is expressed as a
+// same-origin '/api/*' proxy instead of an absolute loopback origin.
+//
 // This module decides WHICH HOST. It never decides product or seller
 // visibility. It reads only the NAMES above; no secret value is ever logged.
 
@@ -47,6 +56,10 @@ export const DEVELOPMENT_BACKEND_URL = 'http://localhost:8001';
 export const BACKEND_URL_ENV_VARS = [
   'NEXT_PUBLIC_BACKEND_URL',
   'NEXT_PUBLIC_API_URL',
+  // Legacy alias the API client accepted before it joined this resolver. Kept
+  // so a deployment that sets only this name keeps working; ranked below both
+  // NEXT_PUBLIC_API_* names so it can never outrank the real setting.
+  'NEXT_PUBLIC_API_BASE_URL',
   'REACT_APP_BACKEND_URL',
   'VITE_API_BASE_URL',
 ] as const;
@@ -70,6 +83,37 @@ const LOOPBACK_RE = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i;
 export function isProductionBuild(env: EnvLike): boolean {
   if (env.VERCEL_ENV) return env.VERCEL_ENV === 'production';
   return env.NODE_ENV === 'production';
+}
+
+/**
+ * True when this process is a DEPLOYED environment: a Vercel deployment
+ * (Production or Preview) or any production build. Only a local run -
+ * `next dev`, `vercel dev`, a test process - is not deployed.
+ *
+ * Why Preview counts: a Vercel Preview runs in the cloud, where a loopback
+ * backend is unreachable. Preview used to fall back to http://localhost:8001,
+ * so a preview deployment with no backend variable served a site whose /api/*
+ * rewrite and sitemap both targeted a machine that does not exist. Preview now
+ * falls back to the deployed backend, the same host Production uses, while an
+ * explicit variable (Preview-scoped in Vercel) still wins - that is how a
+ * preview is pointed at a staging API if one is wanted.
+ */
+export function isDeployedEnvironment(env: EnvLike): boolean {
+  if (env.VERCEL_ENV === 'production' || env.VERCEL_ENV === 'preview') return true;
+  return isProductionBuild(env);
+}
+
+/**
+ * True for a host that only exists on the machine running it. Accepts a bare
+ * hostname (window.location.hostname) or a host:port pair.
+ */
+export function isLoopbackHost(hostname: string | null | undefined): boolean {
+  if (typeof hostname !== 'string') return false;
+  const trimmed = hostname.trim().toLowerCase();
+  if (!trimmed) return false;
+  // Strip an optional port so 'localhost:8001' works as well as 'localhost'.
+  const withoutPort = trimmed.replace(/:\d+$/, '');
+  return LOOPBACK_RE.test(withoutPort);
 }
 
 /**
@@ -151,20 +195,23 @@ export function resolveBackendUrl(
 }
 
 /**
- * The one way to resolve the backend for a real consumer.
+ * The one way to resolve the backend for server-side consumers.
  *
- * Both `src/app/sitemap.ts` and `next.config.ts` call this, so the host the
- * sitemap is generated from and the host `/api/*` is rewritten to are the same
- * host for the same environment — including when NO backend variable is set.
+ * `src/app/sitemap.ts`, `next.config.ts`, `src/lib/productSeoServer.ts` and
+ * `src/lib/cityPageRenderer.tsx` all call this, so the host the sitemap is
+ * generated from, the host `/api/*` is rewritten to and the host server-side
+ * rendering fetches from are the same host for the same environment -
+ * including when NO backend variable is set.
  *
- * The fallback and the loopback policy come from the SAME production check
- * (`isProductionBuild`), which is the only production detection in the app:
+ * The fallback and the loopback policy come from the SAME deployed check
+ * (`isDeployedEnvironment`), which is the only deployment detection in the app:
  *
- *   Vercel Production, and any build with NODE_ENV=production and no
- *   VERCEL_ENV:  fallback https://midconnect.onrender.com, loopback rejected.
+ *   Vercel Production, Vercel Preview, and any build with NODE_ENV=production
+ *   and no VERCEL_ENV:  fallback https://midconnect.onrender.com, loopback
+ *                       rejected.
  *
- *   Vercel Preview, local development, and any non-production build:
- *                fallback http://localhost:8001, loopback allowed.
+ *   Local development and any non-production local run:
+ *                       fallback http://localhost:8001, loopback allowed.
  *
  * Previously the sitemap fell back to the deployed backend while the rewrite
  * fell back to localhost, so a production build missing both variables emitted
@@ -172,10 +219,68 @@ export function resolveBackendUrl(
  * machine that does not exist.
  */
 export function resolveBackendUrlForEnv(env: EnvLike): ResolvedBackendUrl {
-  const production = isProductionBuild(env);
+  const deployed = isDeployedEnvironment(env);
   return resolveBackendUrl(
     env,
-    production ? PRODUCTION_BACKEND_URL : DEVELOPMENT_BACKEND_URL,
-    { rejectLoopback: production }
+    deployed ? PRODUCTION_BACKEND_URL : DEVELOPMENT_BACKEND_URL,
+    { rejectLoopback: deployed }
   );
+}
+
+export type ApiBaseSource = BackendUrlSource | 'same-origin-proxy';
+
+export interface ResolvedApiBase {
+  /**
+   * An absolute origin, or '' meaning "this site's own origin". '' is only ever
+   * returned for a browser; it tells the API client to request the relative
+   * path and let the /api/* rewrite in next.config.ts forward it.
+   */
+  url: string;
+  source: ApiBaseSource;
+  rejected: { name: string; reason: string }[];
+}
+
+/**
+ * The base URL `src/lib/api.ts` prefixes onto every request - the ONE resolver
+ * shared by the browser bundle and by server-side rendering / static
+ * generation.
+ *
+ * @param env
+ *   environment object. In the browser only NEXT_PUBLIC_* names and NODE_ENV
+ *   are actually inlined by Next, so pre-existing server-only names read as
+ *   undefined there; that is a property of the platform, not of this module.
+ * @param hostname
+ *   `window.location.hostname` in the browser, or null on the server (there is
+ *   no location there).
+ *
+ * SERVER (hostname === null) always gets an ABSOLUTE origin: Node has no
+ * document to resolve a relative URL against. This is what fixes static
+ * generation - the old resolver returned '', so every build-time request threw
+ * CONFIG_ERROR / "API URL not configured" and the homepage, product list and
+ * category pages were prerendered with empty data.
+ *
+ * BROWSER gets the same host, except that a loopback backend is expressed as
+ * '' - a relative URL, so the request goes to the site's own origin and the
+ * /api/* rewrite in next.config.ts forwards it to exactly that loopback host.
+ * That keeps local development on its proxy (no CORS, first-party cookies)
+ * without this module ever handing a page an absolute http://localhost base.
+ *
+ * A DEPLOYED environment therefore can never end up on loopback:
+ * `resolveBackendUrlForEnv` has already rejected loopback values and refused
+ * the loopback fallback there, so this function can only return a real origin
+ * (or '' - the site's own public origin - in a browser).
+ */
+export function resolveApiBaseUrl(env: EnvLike, hostname: string | null): ResolvedApiBase {
+  const resolved = resolveBackendUrlForEnv(env);
+
+  if (hostname === null) {
+    return { url: resolved.url, source: resolved.source, rejected: resolved.rejected };
+  }
+
+  if (isLoopbackHost(new URL(resolved.url).hostname)) {
+    // Reachable from the browser only through the origin it is served from.
+    return { url: '', source: 'same-origin-proxy', rejected: resolved.rejected };
+  }
+
+  return { url: resolved.url, source: resolved.source, rejected: resolved.rejected };
 }
