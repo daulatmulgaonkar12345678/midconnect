@@ -42,6 +42,10 @@ import io
 # Load environment variables from .env file
 load_dotenv()
 
+# Explicit, validated origin allow-list shared by HTTP CORS and Socket.IO.
+# Imported after load_dotenv() so a CORS_ORIGINS value from .env is honoured.
+from web_origins import resolve_allowed_origins  # noqa: E402  (follows load_dotenv)
+
 # Import services for clean architecture
 from services.listing_service import ListingService
 from services.product_identity_service import ProductIdentityService
@@ -1136,74 +1140,39 @@ ENVIRONMENT = os.getenv("ENVIRONMENT", "development").lower()
 DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 IS_PRODUCTION = ENVIRONMENT == "production" and not DEBUG
 
-# Define allowed origins for web clients (when needed)
-PRODUCTION_WEB_ORIGINS = [
-    "https://midconnect-ten.vercel.app",
-    "https://midconnect.vercel.app",
-    "https://udyogconnect.in",
-    "https://www.udyogconnect.in"
-    # Add other production web domains here
-]
-
-# Development origins for local testing
-DEVELOPMENT_ORIGINS = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "http://127.0.0.1:3000",
-]
+# One validated allow-list for every browser-facing surface.
+# Adding an origin means editing DEFAULT_ALLOWED_ORIGINS in web_origins.py or
+# setting CORS_ORIGINS (comma separated, exact origins only -- a wildcard such as
+# https://*.vercel.app is rejected and logged). A Vercel Preview is allowed only
+# by naming that exact preview host.
+ALLOWED_WEB_ORIGINS = resolve_allowed_origins()
 
 
 def get_cors_origins():
+    """Compatibility entry point: the shared, validated origin allow-list.
+
+    The list is resolved once at import time into ``ALLOWED_WEB_ORIGINS``; this
+    function exists only so existing callers keep working. Both FastAPI's
+    CORSMiddleware and Socket.IO use ``ALLOWED_WEB_ORIGINS`` directly, because
+    with ``allow_credentials=True`` a wildcard is rejected by browsers and must
+    never be returned.
     """
-    Returns CORS origins based on environment.
-    
-    CRITICAL FIX: 
-    - When allow_credentials=True, browsers REJECT wildcard origins ["*"]
-    - Must always return explicit list of allowed origins
-    
-    Mobile apps (Expo/React Native):
-    - Always work regardless of this setting
-    - They bypass CORS entirely (direct HTTP, not browser XHR)
-    
-    Web clients:
-    - Need explicit origin list for credentials to work
+    return list(ALLOWED_WEB_ORIGINS)
+
+
+def get_allowed_origins(env=None):
+    """Re-resolve the allow-list from ``env`` (default: this process).
+
+    Used by tests and by operators checking what a given configuration
+    yields; the running application uses ``ALLOWED_WEB_ORIGINS``.
     """
-    # Check for environment variable first (for production flexibility)
-    env_origins = os.environ.get("CORS_ORIGINS", "")
-    if env_origins:
-        return [o.strip() for o in env_origins.split(",") if o.strip()]
-    
-    # FIXED: Always return explicit origins (wildcard + credentials = browser reject)
-    ALLOWED_ORIGINS = [
-        # Production domains - UdyogConnect
-        "https://www.udyogconnect.in",
-        "https://udyogconnect.in",
-        # Production domains - MidConnect legacy
-        "https://midconnect-ten.vercel.app",
-        "https://midconnect.vercel.app",
-        "https://midconnect.onrender.com",
-        # Vercel preview deployments pattern
-        "https://midconnect-git-main.vercel.app",
-        "https://midconnect-git-main-daulatmulgaonkargmailcoms-projects.vercel.app",
-        "https://midconnect-e2kzxlgcq-daulatmulgaonkargmailcoms-projects.vercel.app",
-        # Development
-        "http://localhost:3000",
-        "http://localhost:3001",
-        "http://localhost:8001",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:3001",
-        # Emergent preview URLs
-        "https://app.emergent.sh",
-        "https://seo-scaling-hub.preview.emergentagent.com",
-    ]
-    
-    # In both dev and prod, return explicit list (credentials require it)
-    return ALLOWED_ORIGINS
+    return resolve_allowed_origins(env)
+
 
 app.add_middleware(
     CORSMiddleware,
     # Origins: MUST be explicit list when credentials=True
-    allow_origins=get_cors_origins(),
+    allow_origins=ALLOWED_WEB_ORIGINS,
     
     # CRITICAL: Set to True for web clients with credentials/tokens
     # We need this for proper preflight handling with Authorization headers
@@ -15387,16 +15356,9 @@ app.include_router(quotation_router, prefix="/api/business-tools")
 import socketio as _socketio
 sio = _socketio.AsyncServer(
     async_mode='asgi',
-    cors_allowed_origins=[
-        "https://www.udyogconnect.in",
-        "https://udyogconnect.in",
-        "https://midconnect-ten.vercel.app",
-        "https://midconnect.vercel.app",
-        "https://midconnect.onrender.com",
-        "https://midconnect-git-main.vercel.app",
-        "http://localhost:3000",
-        "http://localhost:3001",
-    ],
+    # Same list as HTTP CORS: a browser origin allowed to call the API is also
+    # allowed to open the socket, and nothing more.
+    cors_allowed_origins=ALLOWED_WEB_ORIGINS,
     cors_credentials=True,
     logger=False,
     engineio_logger=False,
@@ -15893,7 +15855,11 @@ async def startup_db_client():
                 "firebaseUid": {"$type": "string"}
             }
         )
-        await safe_create_index(db.users, [("email", 1)], "users_email", background=True)
+        # Unique, non-sparse: the email constraint must hold in the database, not only
+        # in application code. The name must stay "email_1" -- that is the key-derived
+        # name MongoDB allocates, so this statement updates the existing index instead
+        # of adding a second one. "users_email" is only the log label.
+        await safe_create_index(db.users, [("email", 1)], "users_email", unique=True, background=True)
         await safe_create_index(db.users, [("isSeller", 1), ("sellerStatus", 1)], "users_seller", background=True)
         
         # categories indexes

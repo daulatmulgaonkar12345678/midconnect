@@ -152,9 +152,11 @@ async def run_index_migration(db):
     # ==================== USERS INDEXES ====================
     user_indexes = [
         # Email lookup (Firebase UID alternative)
+        # Unique and non-sparse, with the key-derived name, so this matches the
+        # background index server.py creates instead of requesting a second one.
         {
             "keys": [("email", 1)],
-            "options": {"unique": True, "sparse": True, "name": "idx_users_email_unique"}
+            "options": {"unique": True, "name": "email_1"}
         },
         # Firebase UID
         {

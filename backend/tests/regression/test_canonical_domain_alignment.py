@@ -21,9 +21,12 @@ from services.city_seo_service import CitySEOService
 APEX = "https://udyogconnect.in"
 
 # Files allowed to contain the literal https://www.udyogconnect.in:
-#  - backend/server.py: CORS allow-list that must accept BOTH hosts
+#  - backend/web_origins.py: the shared CORS/Socket.IO allow-list that must
+#    accept BOTH hosts (this list used to live in server.py)
+#  - backend/server.py: retained for any remaining legacy reference
 #  - frontend/src/lib/siteUrl.ts: LEGACY_WWW_URL conversion helper (never emitted)
 KEEP_WWW = {
+    os.path.normpath(os.path.join(_BACKEND, "web_origins.py")),
     os.path.normpath(os.path.join(_BACKEND, "server.py")),
     os.path.normpath(
         os.path.join(_BACKEND, "..", "frontend", "src", "lib", "siteUrl.ts")
