@@ -270,6 +270,24 @@ export interface ResolvedApiBase {
  * the loopback fallback there, so this function can only return a real origin
  * (or '' - the site's own public origin - in a browser).
  */
+/**
+ * The Socket.IO origin - absolute, always.
+ *
+ * A Next.js rewrite proxies ordinary HTTP; it does not carry a WebSocket
+ * upgrade. Handing `io()` the same-origin '' that resolveApiBaseUrl() returns
+ * for a local browser would therefore leave the socket long-polling through the
+ * rewrite instead of opening a WebSocket. So the socket gets the resolved
+ * backend origin itself: http://localhost:8001 during local development (the
+ * FastAPI socket server already allows that origin), the deployed backend in
+ * Preview and Production (where loopback values are rejected before they can
+ * reach here).
+ *
+ * The endpoint path, e.g. '/api/socket.io/', stays a client concern.
+ */
+export function resolveSocketBaseUrl(env: EnvLike): string {
+  return resolveBackendUrlForEnv(env).url;
+}
+
 export function resolveApiBaseUrl(env: EnvLike, hostname: string | null): ResolvedApiBase {
   const resolved = resolveBackendUrlForEnv(env);
 

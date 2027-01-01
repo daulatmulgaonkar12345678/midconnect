@@ -16,7 +16,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -26,6 +26,7 @@ const require = createRequire(import.meta.url);
 
 const {
   resolveApiBaseUrl,
+  resolveSocketBaseUrl,
   resolveBackendUrlForEnv,
   isDeployedEnvironment,
   isLoopbackHost,
@@ -196,28 +197,25 @@ test('isLoopbackHost recognises exactly the local hosts', () => {
 // ------------------------------------------------------------- source pins
 // The resolver above is only the single source of truth if the consumers use it.
 
-test('src/lib/api.ts has exactly one resolver: no second env chain, no hostname guessing', () => {
+test('the API client reads its base from the one module, with no second env chain', () => {
   const api = read('src/lib/api.ts');
 
-  assert.match(api, /import \{ resolveApiBaseUrl \} from '\.\/backendUrl'/, 'api.ts must import the shared resolver');
-  assert.match(api, /resolveApiBaseUrl\(\s*API_ENV/, 'api.ts must call it with the explicit env names');
-  assert.match(api, /typeof window === 'undefined' \? null : window\.location\.hostname/,
-    'the browser passes its hostname; the server says "no location"');
-
-  // The removed resolver, by declaration rather than by mention: the header
-  // above legitimately names it while explaining what was removed.
+  assert.match(api, /import \{ API_BASE \} from '\.\/apiBase'/, 'api.ts must take the shared base');
+  assert.match(api, /const API_URL = API_BASE\.url;/, 'and use it unchanged');
+  assert.doesNotMatch(api, /process\.env\.[A-Z_]+/, 'api.ts must not read the environment any more');
   assert.doesNotMatch(api, /function getApiUrl|const getApiUrl|=\s*getApiUrl\(/, 'the second resolver must not come back');
-
-  // Hard-coded hosts, as string literals (prose cannot contain the quotes).
-  assert.doesNotMatch(api, /['"`]https?:\/\/(?:localhost|127\.0\.0\.1|midconnect\.onrender\.com)/,
-    'no hostname guessing and no hard-coded backend in the API client');
+  assert.doesNotMatch(api, /['"`]https?:\/\/(?:localhost|127\.0\.0\.1|midconnect\.onrender\.com)/, 'no hard-coded backend');
   assert.doesNotMatch(api, /hostname\s*(?:===|!==|\.includes)/, 'no per-hostname fallback branches');
-  assert.doesNotMatch(api, /process\.env\.[A-Z_]+\s*\|\|/, 'no ad-hoc priority chain');
+});
 
-  // Only the names handed to the shared resolver may be read at all: env
-  // reading is confined to the one API_ENV object.
-  const envBlock = api.match(/const API_ENV = \{([\s\S]*?)\};/);
-  assert.ok(envBlock, 'the API client must build its env object in one place');
+test('src/lib/apiBase.ts is the ONLY module that reads backend environment variables', () => {
+  const base = read('src/lib/apiBase.ts');
+  assert.match(base, /export const API_BASE_URL: string = API_BASE\.url;/, 'exposes the http base');
+  assert.match(base, /export const SOCKET_BASE_URL: string = resolveSocketBaseUrl\(API_ENV\);/, 'exposes the absolute socket base');
+
+  // Statically referenced names, so Next can inline the browser values.
+  const envBlock = base.match(/const API_ENV = \{([\s\S]*?)\};/);
+  assert.ok(envBlock, 'the env object must be built in one place');
   const names = [...envBlock[1].matchAll(/^\s*([A-Z_]+):/gm)].map((m) => m[1]).sort();
   assert.deepEqual(names, [
     'NEXT_PUBLIC_API_BASE_URL',
@@ -227,13 +225,19 @@ test('src/lib/api.ts has exactly one resolver: no second env chain, no hostname 
     'REACT_APP_BACKEND_URL',
     'VERCEL_ENV',
     'VITE_API_BASE_URL',
-  ], 'the API client reads only the shared resolver inputs');
+  ], 'exactly the resolver inputs, and nothing else');
+  // Count code lines only: the header comment quotes the old patterns verbatim.
+  const codeLines = base
+    .split('\n')
+    .filter((line) => !/^\s*(\*|\/\/)/.test(line))
+    .join('\n');
   assert.equal(
-    // (?![A-Z_*]) : the header's `process.env.NEXT_PUBLIC_*` prose is not a read.
-    [...api.matchAll(/process\.env\.([A-Z_]+)(?![A-Z_*])/g)].length,
+    [...codeLines.matchAll(/process\.env\.([A-Z_]+)(?![A-Z_*])/g)].length,
     names.length,
     'no environment variable is read outside API_ENV'
   );
+  // Precedence stays the resolver's: this module must not sort the names itself.
+  assert.doesNotMatch(base, /\|\|\s*process\.env\./, 'no competing precedence rule');
 });
 
 test('the CONFIG_ERROR guard fires only where a relative URL is impossible', () => {
@@ -254,5 +258,122 @@ test('server-side SEO fetchers resolve through the shared resolver, never an emp
       `${file} must resolve an absolute origin through the shared server resolver`
     );
     assert.doesNotMatch(source, /process\.env\.REACT_APP_BACKEND_URL/, `${file} must not keep its own priority chain`);
+  }
+});
+
+// --------------------------------------------------------------- Socket.IO
+// A rewrite proxies HTTP; it does not carry a WebSocket upgrade.
+
+test('the socket origin is absolute in every environment, never the same-origin proxy', () => {
+  for (const env of [localEnv(), previewEnv(), productionEnv(), {}, { VERCEL_ENV: 'development' }]) {
+    const url = resolveSocketBaseUrl(env);
+    assert.match(url, /^https?:\/\//, `socket must be absolute for ${JSON.stringify(env)}`);
+    assert.notEqual(url, '');
+    assert.notEqual(url, 'same-origin', 'the socket must never inherit the HTTP proxy base');
+  }
+});
+
+test('local development socket reaches the local backend, which already allows that origin', () => {
+  assert.equal(resolveSocketBaseUrl(localEnv()), DEVELOPMENT_BACKEND_URL);
+});
+
+test('a deployed socket uses the deployed backend and can never be loopback', () => {
+  assert.equal(resolveSocketBaseUrl(previewEnv()), PRODUCTION_BACKEND_URL);
+  assert.equal(resolveSocketBaseUrl(productionEnv()), PRODUCTION_BACKEND_URL);
+  assert.equal(
+    resolveSocketBaseUrl(productionEnv({ NEXT_PUBLIC_BACKEND_URL: DEVELOPMENT_BACKEND_URL })),
+    PRODUCTION_BACKEND_URL,
+    'a loopback override is rejected before it can reach the socket'
+  );
+});
+
+test('the socket and the HTTP base agree whenever HTTP is not the local proxy', () => {
+  for (const env of [productionEnv(), previewEnv(), { VERCEL_ENV: 'preview' }]) {
+    assert.equal(resolveSocketBaseUrl(env), resolveApiBaseUrl(env, APEX).url);
+  }
+});
+
+// ------------------------------------------------------- reference inventory
+
+test('backend environment variables are read in exactly one module', () => {
+  // Populated incrementally: this list is allowed to shrink, never to grow
+  // outside src/lib.
+  const readers = ['src/lib/apiBase.ts'];
+  const offenders = [];
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!/\.(ts|tsx)$/.test(entry.name)) continue;
+      const relative = path.relative(path.join(here, '..', '..'), full).replace(/\\/g, '/');
+      if (readers.includes(relative)) continue;
+      const source = readFileSync(full, 'utf8');
+      if (/process\.env\.(NEXT_PUBLIC_API_URL|NEXT_PUBLIC_BACKEND_URL|NEXT_PUBLIC_API_BASE_URL|REACT_APP_BACKEND_URL|VITE_API_BASE_URL)\b/.test(source)) {
+        offenders.push(relative);
+      }
+    }
+  };
+  walk(path.join(here, '..', '..', 'src'));
+
+  assert.deepEqual(offenders, [], 'only apiBase.ts may read a backend environment variable');
+});
+
+test('no hand-written backend host survives outside the resolver', () => {
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!/\.(ts|tsx)$/.test(entry.name)) continue;
+      const relative = path.relative(path.join(here, '..', '..'), full).replace(/\\/g, '/');
+      if (relative === 'src/lib/backendUrl.ts') continue;
+      // Literal host, as a quoted string: prose in a comment cannot match this.
+      if (/['"`]https?:\/\/(?:midconnect\.onrender\.com|localhost:8001)/.test(readFileSync(full, 'utf8'))) {
+        offenders.push(relative);
+      }
+    }
+  };
+  walk(path.join(here, '..', '..', 'src'));
+  assert.deepEqual(offenders, [], 'the backend host belongs to backendUrl.ts and nowhere else');
+});
+
+test('Socket.IO uses the absolute socket base, and every other request uses the api base', () => {
+  const access = read('src/context/EmployeeAccessContext.tsx');
+  assert.match(access, /io\(SOCKET_BASE_URL, \{/, 'the socket must not follow the same-origin proxy rule');
+  assert.match(access, /path: '\/api\/socket\.io\/'/, 'the socket path is unchanged');
+  assert.match(access, /transports: \['polling', 'websocket'\]/, 'transports are unchanged');
+  assert.match(access, /fetch\(`\$\{API_URL\}\/api\/business-tools\/employee-mgmt\/my-access`/, 'the HTTP call keeps its endpoint');
+});
+
+test('migrated consumers import the shared base instead of reading the environment', () => {
+  for (const file of [
+    'src/context/SubscriptionContext.tsx',
+    'src/components/ServerWarmUp.tsx',
+    'src/app/admin/sellers/page.tsx',
+    'src/app/seller/business-tools/buyers/page.tsx',
+    'src/app/seller/business-tools/roles/page.tsx',
+    'src/app/seller/business-tools/layout.tsx',
+  ]) {
+    const source = read(file);
+    assert.match(source, /from '@\/lib\/apiBase'/, `${file} must import from apiBase`);
+    assert.doesNotMatch(source, /process\.env\.(NEXT_PUBLIC_API_URL|NEXT_PUBLIC_BACKEND_URL|REACT_APP_BACKEND_URL)/, `${file} must not read the environment`);
+  }
+});
+
+test('a relative new URL() always gets an origin, so proxy mode cannot throw', () => {
+  for (const file of [
+    'src/app/seller/business-tools/buyers/page.tsx',
+    'src/app/seller/business-tools/inventory/page.tsx',
+    'src/app/seller/business-tools/low-stock-alerts/page.tsx',
+    'src/app/seller/business-tools/purchase-orders/page.tsx',
+    'src/app/seller/business-tools/suppliers/page.tsx',
+  ]) {
+    const source = read(file);
+    const calls = [...source.matchAll(/new URL\(`\$\{API_URL\}[^)]*\)/g)].map((m) => m[0]);
+    assert.ok(calls.length >= 1, `${file} should still build a URL from the base`);
+    for (const call of calls) {
+      assert.match(call, /, window\.location\.origin\)$/, `${file}: a relative URL needs an origin`);
+    }
   }
 });

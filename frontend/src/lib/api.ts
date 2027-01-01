@@ -15,7 +15,7 @@
  */
 
 import { ApiError, ApiResponse } from '@/types/api';
-import { resolveApiBaseUrl } from './backendUrl';
+import { API_BASE } from './apiBase';
 import type {
   Category,
   Product,
@@ -97,27 +97,10 @@ export type {
 // this client called another - and a production build could hand the browser a
 // localhost base. There is now one resolver: resolveApiBaseUrl().
 //
-// The names are listed explicitly rather than passing `process.env` straight
-// through, because Next only inlines statically written
-// `process.env.NEXT_PUBLIC_*` references into the browser bundle; a dynamic
-// `env[name]` lookup would read undefined there. In the browser only the
-// NEXT_PUBLIC_* values and NODE_ENV exist; the legacy server-only names are
-// read on the server, where they are real.
-const API_ENV = {
-  NEXT_PUBLIC_BACKEND_URL: process.env.NEXT_PUBLIC_BACKEND_URL,
-  NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
-  NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
-  REACT_APP_BACKEND_URL: process.env.REACT_APP_BACKEND_URL,
-  VITE_API_BASE_URL: process.env.VITE_API_BASE_URL,
-  VERCEL_ENV: process.env.VERCEL_ENV,
-  NODE_ENV: process.env.NODE_ENV,
-};
-
-const API_BASE = resolveApiBaseUrl(
-  API_ENV,
-  typeof window === 'undefined' ? null : window.location.hostname
-);
-
+// The environment names live in src/lib/apiBase.ts, together with the base
+// every first-party browser request uses. This module no longer reads them
+// itself, so `NEXT_PUBLIC_*` is written in exactly one file and the API client
+// and the screens that call it can never resolve different backends.
 /**
  * Absolute origin, or '' in a browser where the request goes to this site's own
  * origin and the /api/* rewrite forwards it to the same backend resolved here.
@@ -775,19 +758,25 @@ export const deleteAccount = (token: string, reason: string = '') =>
 // ==================== Seller Catalog API ====================
 
 export interface SellerCatalogResponse {
+  /**
+   * The catalog seller block. Fields are nullable because the route emits
+   * whatever the seller profile holds (`profile.get(...) or seller.get(...)`)
+   * and omits nothing, so an unset address/phone reaches the client as null.
+   * Typing them as always-present made the payload impossible to model.
+   */
   seller: {
     id: string;
-    slug: string;
-    companyName: string;
+    slug: string | null;
+    companyName: string | null;
     logo: string | null;
     bannerImage: string | null;
     location: {
-      city: string;
-      state: string;
-      address: string;
+      city: string | null;
+      state: string | null;
+      address: string | null;
     };
-    phone: string;
-    email: string;
+    phone: string | null;
+    email: string | null;
     enterpriseEstablishmentYear: number | null;
     platformRegistrationYear: number | null;
     gstVerified: boolean;
@@ -802,7 +791,7 @@ export interface SellerCatalogResponse {
     categoryId: string;
     categoryName: string;
     categorySlug: string;
-    categoryIcon: string;
+    categoryIcon: string | null;
     avgRating: number;
     totalReviews: number;
     totalProducts: number;
@@ -814,7 +803,14 @@ export interface SellerCatalogResponse {
       description: string;
       images: string[];
       pricingSlabs: Array<{minQty: number; maxQty: number; price: number}>;
-      moq: number;
+      /** Price at this listing's MOQ, from the backend rule. Absent = quote only. */
+      moqPrice?: number | null;
+      /** The quantity `moqPrice` applies to, when the listing states one. */
+      minimumOrderQuantity?: number | null;
+      /** Volume ladder, JSON-safe, with its own quantity ranges. */
+      pricingTiers?: PricingTier[];
+      /** Raw stored MOQ. Absent when the listing states none. */
+      moq?: number | null;
       avgRating: number;
       totalReviews: number;
       stockStatus: string;
@@ -944,7 +940,10 @@ export const getAdminUsers = (token: string, options?: {
   const params = new URLSearchParams();
   if (options?.search) params.append('search', sanitizeInput(options.search));
   if (options?.status) params.append('status', options.status);
-  if (options?.isSeller !== undefined) params.append('isSeller', options.isSeller.toString());
+  // GET /api/admin/users declares `is_seller` WITHOUT Query(alias=) (server.py:10829),
+  // so FastAPI matches query keys against that exact name only; the camelCase spelling
+  // `isSeller` was silently dropped by the backend.
+  if (options?.isSeller !== undefined) params.append('is_seller', options.isSeller.toString());
   if (options?.page) params.append('page', Math.max(1, options.page).toString());
   if (options?.limit) params.append('limit', Math.min(options.limit || 20, 100).toString());
   return fetchWithAuth<{ users: AdminUser[]; total: number; pages: number }>(`/admin/users?${params.toString()}`, token);
@@ -965,9 +964,12 @@ export const getAdminProducts = (token: string, options?: {
   limit?: number;
 }): Promise<{ products: AdminProduct[]; total: number; pages: number }> => {
   const params = new URLSearchParams();
-  if (options?.categoryId) params.append('categoryId', options.categoryId);
+  // GET /api/admin/products declares snake_case query parameters WITHOUT Query(alias=)
+  // (backend/server.py:10281), and FastAPI matches query keys against those exact names,
+  // so the camelCase spellings `categoryId`/`includeInactive` are silently dropped.
+  if (options?.categoryId) params.append('category_id', options.categoryId);
   if (options?.search) params.append('search', sanitizeInput(options.search));
-  if (options?.includeInactive) params.append('includeInactive', 'true');
+  if (options?.includeInactive) params.append('include_inactive', 'true');
   if (options?.page) params.append('page', Math.max(1, options.page).toString());
   if (options?.limit) params.append('limit', Math.min(options.limit || 20, 100).toString());
   return fetchWithAuth<{ products: AdminProduct[]; total: number; pages: number }>(`/admin/products?${params.toString()}`, token);
@@ -2040,8 +2042,24 @@ export interface EnterpriseProductSeller {
   searchableAttributes: Record<string, string | number>;
   attributeLabels: Record<string, string>;
   pricingTiers: PricingTier[];
-  lowestPrice?: number;
-  moq: number;
+  /**
+   * The price available at this listing's minimum order quantity, from the
+   * backend rule (`services/listing_price_service`). Absent or null when the
+   * listing publishes no price -- the surface must then show a quote request
+   * rather than a volume-tier price.
+   */
+  lowestPrice?: number | null;
+  /**
+   * The quantity `lowestPrice` applies to: the listing's own MOQ. Absent when
+   * the listing states none, so no quantity claim may be printed with the price.
+   */
+  minimumOrderQuantity?: number | null;
+  /**
+   * Raw stored MOQ. Required by the enterprise payload, but the seller-catalog
+   * one omits it when the listing states none, so callers read it through
+   * `usableQuantity` rather than assuming a number.
+   */
+  moq?: number | null;
   stock: number;
   leadTimeDays?: number;
   images: string[];
@@ -2065,6 +2083,12 @@ export interface EnterpriseProductResponse {
     categoryId?: string;
     categoryName?: string;
     product_type?: 'raw_material' | 'standard_product';
+    /**
+     * The stored selling unit ("pieces", "kg", ...). The seller card and the
+     * enquiry text print it next to the price, so it must be readable here
+     * rather than through a cast.
+     */
+    unit?: string | null;
   };
   specTemplate?: {
     templateId: string;

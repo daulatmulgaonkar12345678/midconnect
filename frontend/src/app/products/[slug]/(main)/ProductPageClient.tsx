@@ -8,7 +8,7 @@
 // duplicated identity content. All interactivity (data fetching, filters,
 // calculators, inquiry/WhatsApp/compare flows) is unchanged.
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/context/AuthContext';
 import {
@@ -21,12 +21,25 @@ import {
   ProductFacetsResponse,
   FilterRequest
 } from '@/lib/api';
+import { API_BASE_URL as API_URL } from '@/lib/apiBase';
+import { usableQuantity } from '@/lib/listingPrice';
+import {
+  ProductView,
+  SortField,
+  SortOrder,
+  encodeView,
+  viewFromQuery,
+  sameView,
+  sameQuery,
+  mergeQuery,
+  toRequestAttributes,
+  sortRawSellers,
+} from '@/lib/productViewUrl';
 import { CitySellerGroup } from '@/components/ProductSEO';
-import MaterialCalculatorCard, { CalculationResult } from '@/components/calculator/MaterialCalculatorCard';
+import MaterialCalculatorCard from '@/components/calculator/MaterialCalculatorCard';
 import SellerPriceComparison, { RawMaterialSeller } from '@/components/calculator/SellerPriceComparison';
-import ModernDynamicCalculator from '@/components/calculator/ModernDynamicCalculator';
-import CalculatorSellerCards from '@/components/calculator/CalculatorSellerCards';
-import RawMaterialSellerCard from '@/components/product/RawMaterialSellerCard';
+import ModernDynamicCalculator, { DynamicCalculationResult } from '@/components/calculator/ModernDynamicCalculator';
+import RawMaterialSellerCard, { Seller as CalculatorSellerWithRate } from '@/components/product/RawMaterialSellerCard';
 import StandardSellerCard from '@/components/product/StandardSellerCard';
 import {
   Package,
@@ -356,7 +369,8 @@ function CompareModal({
                 <td className="p-3 text-sm text-slate-600">MOQ</td>
                 {sellers.map(s => (
                   <td key={s.listingId} className="p-3 text-sm font-medium text-slate-900">
-                    {s.moq.toLocaleString()}
+                    {/* A listing that states no MOQ has none to print. */}
+                    {usableQuantity(s.moq)?.toLocaleString() ?? '-'}
                   </td>
                 ))}
               </tr>
@@ -429,14 +443,23 @@ export default function EnterpriseProductPage() {
     availableCities?: string[];
   } | null>(null);
 
-  // Filter state
-  const [filters, setFilters] = useState<FilterState>({});
-  const [sortBy, setSortBy] = useState<'price' | 'leadTime' | 'stock'>('price');
-  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
-  const [filterLoading, setFilterLoading] = useState(false);
+  // Sort and filters live in ONE object so a URL navigation can hand the page a
+  // whole view at once, and so the query string cannot disagree with the state.
+  // Destructured below to the old names, so every consumer reads what it did.
+  const searchParams = useSearchParams();
+  const [view, setView] = useState<ProductView>(() => viewFromQuery(searchParams));
+  const {
+    filters,
+    sortBy,
+    sortOrder,
+    location: locationFilter,
+    seller: sellerFilter,
+  } = view;
+
+  // Which view's listing request is in flight. Only the newest request may
+  // write results, the fallback message or this spinner.
+  const [inflightKey, setInflightKey] = useState<string | null>(null);
   const [fallbackMessage, setFallbackMessage] = useState<string | null>(null);
-  const [locationFilter, setLocationFilter] = useState<string>('all');
-  const [sellerFilter, setSellerFilter] = useState<string>('all');
 
   // Compare state
   const [isComparing, setIsComparing] = useState(false);
@@ -456,7 +479,6 @@ export default function EnterpriseProductPage() {
 
   // Raw material calculator state
   const [productType, setProductType] = useState<'raw_material' | 'standard_product'>('standard_product');
-  const [calculationResult, setCalculationResult] = useState<CalculationResult | null>(null);
   const [rawMaterialInquiry, setRawMaterialInquiry] = useState<{
     open: boolean;
     seller: RawMaterialSeller | null;
@@ -465,11 +487,10 @@ export default function EnterpriseProductPage() {
   
   // Configurable calculator state
   const [linkedCalculatorId, setLinkedCalculatorId] = useState<string | null>(null);
-  const [dynamicCalcResult, setDynamicCalcResult] = useState<any>(null);
-  const [sellersWithRates, setSellersWithRates] = useState<any[]>([]);
-  const [inquiryModalOpen, setInquiryModalOpen] = useState(false);
-  const [selectedSellerForInquiry, setSelectedSellerForInquiry] = useState<any>(null);
-  const [calculatedPriceForInquiry, setCalculatedPriceForInquiry] = useState<number>(0);
+  const [dynamicCalcResult, setDynamicCalcResult] = useState<DynamicCalculationResult | null>(null);
+  // GET /api/calculator/sellers-by-product/{id} returns a bare JSON array; each item's
+  // seller fields come from a $lookup into users and are nullable.
+  const [sellersWithRates, setSellersWithRates] = useState<CalculatorSellerWithRate[]>([]);
   
   // WhatsApp state for inquiry modal
   const [inquirySubmitted, setInquirySubmitted] = useState(false);
@@ -486,7 +507,6 @@ export default function EnterpriseProductPage() {
     
     // If it looks like an ObjectId, check for redirect
     if (isObjectId(productId)) {
-      const API_URL = process.env.NEXT_PUBLIC_API_URL || process.env.REACT_APP_BACKEND_URL || '';
       
       fetch(`${API_URL}/api/redirect/product/${productId}`)
         .then(res => res.json())
@@ -540,7 +560,7 @@ export default function EnterpriseProductPage() {
         console.log('Product type:', pType);
         
         // Only load calculator for raw_material products
-        const API_URL = process.env.NEXT_PUBLIC_API_URL || process.env.REACT_APP_BACKEND_URL || '';
+
         const actualProductId = productData.product._id;
         const categoryId = productData.product.categoryId;
         
@@ -602,53 +622,123 @@ export default function EnterpriseProductPage() {
     loadData();
   }, [productId, redirectChecked, router]);
 
-  // Apply filters
+  // ---- URL -> state -------------------------------------------------------
+  // The query string is the source of truth. It is decoded during render (never
+  // in an effect, which would loop and is a lint error here) and the decoded
+  // view is adopted only when the query TEXT changes. That sentinel is what
+  // makes Back/Forward restore a view while the page's own push cannot echo
+  // back into state.
+  //
+  // Facets are passed in so a URL-borne numeric attribute is typed correctly on
+  // the very first request rather than being coerced a request later.
+  const currentQuery = searchParams.toString();
+  const urlView = useMemo(
+    () => viewFromQuery(new URLSearchParams(currentQuery), facets),
+    [currentQuery, facets]
+  );
+  const [syncedQuery, setSyncedQuery] = useState(() => currentQuery);
+  if (syncedQuery !== currentQuery) {
+    setSyncedQuery(currentQuery);
+    if (!sameView(view, urlView)) setView(urlView);
+  }
+  // Note: the facets arriving must NOT re-adopt the URL view. Until this page's
+  // own push lands, `view` is deliberately ahead of the URL, so re-adopting here
+  // would undo a selection the user just made. Attribute typing is not lost:
+  // toRequestAttributes() coerces against the facets at request time, so the
+  // first request already carries numbers where numbers belong.
+
+  // ---- state -> URL -------------------------------------------------------
+  // One effect owns every URL write. A request reply can therefore never write
+  // the URL, and an already-correct URL is left alone (no mount-time rewrite).
+  // mergeQuery keeps every parameter this page does not own (an inbound
+  // utm_source, for example) instead of dropping it on the first push.
+  const desiredQuery = useMemo(() => mergeQuery(currentQuery, view), [currentQuery, view]);
+  useEffect(() => {
+    if (!productId) return;
+    if (sameQuery(desiredQuery, currentQuery)) return;
+    const basePath = window.location.pathname;
+    router.push(desiredQuery ? `${basePath}?${desiredQuery}` : basePath, { scroll: false });
+  }, [productId, desiredQuery, currentQuery, router]);
+
+  // Identity of the request this view needs. Two views that encode to the same
+  // query need the same data, so an unrelated re-render cannot cause a refetch.
+  const requestKey = useMemo(() => encodeView(view), [view]);
+
+  // Apply filters. The request contract is unchanged: same endpoint, same
+  // fields, same page/limit. Attributes are typed through the facets so a URL
+  // token can never put NaN or null in the body.
   const applyFilters = useCallback(async () => {
     if (!productId) return;
 
-    setFilterLoading(true);
-    setFallbackMessage(null);
+    const filterRequest: FilterRequest = {
+      attributes: toRequestAttributes(filters, facets),
+      sortBy,
+      order: sortOrder,
+      page: 1,
+      limit: 50
+    };
 
-    try {
-      const filterRequest: FilterRequest = {
-        attributes: Object.keys(filters).length > 0 ? filters : undefined,
-        sortBy,
-        order: sortOrder,
-        page: 1,
-        limit: 50
-      };
+    const result = await filterProductListings(productId as string, filterRequest);
+    return result;
+  }, [productId, filters, sortBy, sortOrder, facets]);
 
-      const result = await filterProductListings(productId as string, filterRequest);
-      setSellers(result.results);
-      setFallbackMessage(result.fallbackMessage || null);
-    } catch (err) {
-      console.error('Filter error:', err);
-    } finally {
-      setFilterLoading(false);
-    }
-  }, [productId, filters, sortBy, sortOrder]);
-
-  // Apply filters when they change
+  // Apply filters when the view changes. The local `cancelled` flag is bound to
+  // this effect instance, so a superseded reply cannot write results, the
+  // fallback message or the spinner.
   useEffect(() => {
-    if (product) {
-      applyFilters();
-    }
-  }, [filters, sortBy, sortOrder, applyFilters, product]);
+    if (!product) return;
+    let cancelled = false;
+
+    (async () => {
+      setInflightKey(requestKey);
+      try {
+        const result = await applyFilters();
+        if (cancelled || !result) return;
+        setSellers(result.results);
+        setFallbackMessage(result.fallbackMessage || null);
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Filter error:', err);
+      } finally {
+        if (!cancelled) setInflightKey(null);
+      }
+    })();
+
+    return () => { cancelled = true; };
+  }, [applyFilters, product, requestKey]);
+
+  const filterLoading = inflightKey !== null && inflightKey === requestKey;
 
   const handleFilterChange = (key: string, value: unknown) => {
-    setFilters(prev => {
-      const next = { ...prev };
+    setView(prev => {
+      const next = { ...prev.filters };
       if (value === undefined || value === '') {
         delete next[key];
       } else {
         next[key] = value as string | number;
       }
-      return next;
+      return { ...prev, filters: next };
     });
   };
 
   const handleClearFilters = () => {
-    setFilters({});
+    setView(prev => ({ ...prev, filters: {} }));
+  };
+
+  // Location and seller are client-side filters, but they are part of the view,
+  // so they are shareable and restorable like the rest.
+  const handleLocationChange = (next: string) => {
+    setView(prev => ({ ...prev, location: next || 'all' }));
+  };
+
+  const handleSellerChange = (next: string) => {
+    setView(prev => ({ ...prev, seller: next || 'all' }));
+  };
+
+  // One sort handler for desktop, mobile and the raw-material list, so the three
+  // surfaces can never disagree about what "sorted by price" means.
+  const handleSortChange = (field: SortField, order: SortOrder) => {
+    setView(prev => ({ ...prev, sortBy: field, sortOrder: order }));
   };
 
   const handleCompareToggle = (listingId: string) => {
@@ -754,83 +844,34 @@ export default function EnterpriseProductPage() {
       imageText = `\n\n🖼️ *Product Image:*\n${inquiryModal.seller.images[0]}`;
     }
     
-    // Build pricing info
+    // Build pricing info. `lowestPrice` is the backend's price at THIS
+    // listing's MOQ (the same rule as the card and the JSON-LD offer), so the
+    // message must state that quantity with it - a price quoted without the
+    // quantity it applies to is the exact overstatement this fixes.
+    const inquiryUnit = (product?.product?.unit || '').trim();
+    const inquiryMoq = inquiryModal.seller?.moq;
     let pricingText = '';
     if (inquiryModal.seller?.lowestPrice) {
-      pricingText = `\n💰 *Listed Price:* ₹${inquiryModal.seller.lowestPrice.toLocaleString('en-IN')} per unit`;
+      const per = inquiryUnit ? `per ${inquiryUnit}` : 'per unit';
+      pricingText = `\n💰 *Listed Price:* ₹${inquiryModal.seller.lowestPrice.toLocaleString('en-IN')} ${per}`;
+      if (typeof inquiryMoq === 'number' && inquiryMoq > 0) {
+        pricingText += ` (at MOQ ${inquiryMoq.toLocaleString('en-IN')})`;
+      }
     }
-    if (inquiryModal.seller?.moq) {
-      pricingText += `\n📦 *MOQ:* ${inquiryModal.seller.moq} units`;
+    if (typeof inquiryMoq === 'number' && inquiryMoq > 0) {
+      pricingText += `\n📦 *MOQ:* ${inquiryMoq.toLocaleString('en-IN')} ${inquiryUnit || 'units'}`;
     }
     
     const messageText = `Hello, I sent an inquiry on UdyogConnect.
 
 🛒 *Product:* ${productName}
-📊 *Quantity Required:* ${inquiryQuantity} units${pricingText}${specsText}${descText}${imageText}
+📊 *Quantity Required:* ${inquiryQuantity} ${inquiryUnit || 'units'}${pricingText}${specsText}${descText}${imageText}
 
 Let's discuss further.`;
     
     const cleanPhone = whatsappInfo.phoneNumber.replace(/^\+/, '');
     const waUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(messageText)}`;
     window.open(waUrl, '_blank');
-  };
-
-  // Raw material inquiry handler with calculation data (LEGACY - uses calculationResult)
-  const handleRawMaterialInquiry = async () => {
-    if (!rawMaterialInquiry.seller || !calculationResult) return;
-
-    if (!isAuthenticated) {
-      router.push(`/login?redirect=${encodeURIComponent(window.location.pathname)}`);
-      return;
-    }
-
-    setSubmittingInquiry(true);
-
-    try {
-      const token = await getIdToken();
-      if (!token) {
-        router.push('/login');
-        return;
-      }
-
-      // Create inquiry with calculation data embedded in message
-      const calculationDetails = `
-Material: ${calculationResult?.material || 'N/A'}
-Shape: ${calculationResult?.shape?.replace?.('_', ' ') || 'N/A'}
-Dimensions: ${calculationResult?.dimensions ? Object.entries(calculationResult.dimensions).map(([k, v]) => `${k}: ${v}`).join(', ') : 'N/A'}
-Quantity: ${calculationResult?.quantity || 1} pieces
-Calculated Weight: ${calculationResult?.total_weight_display || 'N/A'}
-Rate/kg: ₹${rawMaterialInquiry.seller?.rate_per_kg || 0}
-Estimated Total: ₹${rawMaterialInquiry.calculatedPrice?.toLocaleString?.('en-IN') || 0}
-${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
-
-      await createInquiry(token, {
-        sellerId: rawMaterialInquiry.seller.sellerId,
-        listingId: rawMaterialInquiry.seller.listingId,
-        quantity: calculationResult?.quantity || 1,
-        message: calculationDetails.trim(),
-        buyerType,
-        // Include structured calculation data
-        calculationData: {
-          material: calculationResult?.material,
-          shape: calculationResult?.shape,
-          dimensions: calculationResult?.dimensions,
-          quantity: calculationResult?.quantity,
-          weight_per_piece: calculationResult?.weight_per_piece,
-          total_weight: calculationResult?.total_weight,
-          rate_per_kg: rawMaterialInquiry.seller?.rate_per_kg,
-          calculated_price: rawMaterialInquiry.calculatedPrice
-        }
-      });
-
-      setInquirySuccess('Inquiry sent successfully! The seller will contact you soon.');
-      setRawMaterialInquiry({ open: false, seller: null, calculatedPrice: 0 });
-      setInquiryNote('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send inquiry');
-    } finally {
-      setSubmittingInquiry(false);
-    }
   };
 
   // NEW: Raw material inquiry handler using dynamicCalcResult
@@ -883,11 +924,6 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
     } finally {
       setSubmittingInquiry(false);
     }
-  };
-
-  // Handle calculation result from calculator
-  const handleCalculationResult = (result: CalculationResult) => {
-    setCalculationResult(result);
   };
 
   // Generate calculation details for inquiry note
@@ -950,6 +986,14 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
     
     return result;
   }, [sellers, locationFilter, sellerFilter]);
+
+  // The raw-material cards are ordered from a COPY: sorting component state in
+  // place made an unrelated re-render silently reorder the list. Missing lead
+  // times stay at the bottom in both directions (see compareRawSellers).
+  const sortedRawSellers = useMemo(
+    () => sortRawSellers(sellersWithRates, sortBy, sortOrder),
+    [sellersWithRates, sortBy, sortOrder]
+  );
 
   // Loading state
   if (loading) {
@@ -1074,13 +1118,20 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   <div className="flex items-center gap-2">
                     <span className="text-sm text-gray-500">Sort by:</span>
                     <select
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value as 'price' | 'leadTime' | 'stock')}
+                      value={`${sortBy}-${sortOrder}`}
+                      onChange={(e) => {
+                        const [field, order] = e.target.value.split('-') as [SortField, SortOrder];
+                        handleSortChange(field, order);
+                      }}
                       className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      data-testid="raw-sort-select"
                     >
-                      <option value="price">Lowest Price</option>
-                      <option value="leadTime">Fastest Delivery</option>
-                      <option value="stock">Highest Stock</option>
+                      <option value="price-asc">Lowest Price</option>
+                      <option value="price-desc">Highest Price</option>
+                      <option value="leadTime-asc">Fastest Delivery</option>
+                      <option value="leadTime-desc">Slowest Delivery</option>
+                      <option value="stock-asc">Lowest Stock</option>
+                      <option value="stock-desc">Highest Stock</option>
                     </select>
                   </div>
                 </div>
@@ -1090,13 +1141,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
             {/* Raw Material Seller Cards */}
             {dynamicCalcResult && dynamicCalcResult.total_value > 0 && (
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {sellersWithRates
-                  .sort((a, b) => {
-                    if (sortBy === 'price') return a.rate - b.rate;
-                    if (sortBy === 'leadTime') return (a.leadTime || 999) - (b.leadTime || 999);
-                    if (sortBy === 'stock') return (b.stock || 0) - (a.stock || 0);
-                    return 0;
-                  })
+                {sortedRawSellers
                   .map((seller, index) => (
                     <RawMaterialSellerCard
                       key={seller._id}
@@ -1170,9 +1215,8 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   <select
                     value={`${sortBy}-${sortOrder}`}
                     onChange={(e) => {
-                      const [field, order] = e.target.value.split('-');
-                      setSortBy(field as 'price' | 'leadTime' | 'stock');
-                      setSortOrder(order as 'asc' | 'desc');
+                      const [field, order] = e.target.value.split('-') as [SortField, SortOrder];
+                      handleSortChange(field, order);
                     }}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                     data-testid="sort-select"
@@ -1189,7 +1233,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   <h3 className="text-sm font-semibold text-slate-700 mb-3">Filter by Location</h3>
                   <select
                     value={locationFilter}
-                    onChange={(e) => setLocationFilter(e.target.value)}
+                    onChange={(e) => handleLocationChange(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                     data-testid="location-filter-select"
                   >
@@ -1201,7 +1245,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   </select>
                   {locationFilter !== 'all' && (
                     <button
-                      onClick={() => setLocationFilter('all')}
+                      onClick={() => handleLocationChange('all')}
                       className="mt-2 text-xs text-blue-600 hover:text-blue-700"
                     >
                       Clear location filter
@@ -1214,7 +1258,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   <h3 className="text-sm font-semibold text-slate-700 mb-3">Filter by Seller</h3>
                   <select
                     value={sellerFilter}
-                    onChange={(e) => setSellerFilter(e.target.value)}
+                    onChange={(e) => handleSellerChange(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                     data-testid="seller-filter-select"
                   >
@@ -1228,7 +1272,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                   </select>
                   {sellerFilter !== 'all' && (
                     <button
-                      onClick={() => setSellerFilter('all')}
+                      onClick={() => handleSellerChange('all')}
                       className="mt-2 text-xs text-blue-600 hover:text-blue-700"
                     >
                       Clear seller filter
@@ -1240,6 +1284,33 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
 
             {/* ==================== SECTION 3: STANDARD SELLER CARDS ==================== */}
             <div className="flex-1">
+              {/* Sort By (mobile). The desktop control lives in the sidebar, which
+                  is hidden below lg, so this is the only sort control on a phone.
+                  Same handler, same options, same meaning. */}
+              <div className="lg:hidden mb-4 flex items-center gap-3" data-testid="sort-bar-mobile">
+                <label
+                  htmlFor="sort-select-mobile"
+                  className="text-sm font-medium text-slate-700 shrink-0"
+                >
+                  Sort by
+                </label>
+                <select
+                  id="sort-select-mobile"
+                  value={`${sortBy}-${sortOrder}`}
+                  onChange={(e) => {
+                    const [field, order] = e.target.value.split('-') as [SortField, SortOrder];
+                    handleSortChange(field, order);
+                  }}
+                  className="flex-1 px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                  data-testid="sort-select-mobile"
+                >
+                  <option value="price-asc">Price: Low to High</option>
+                  <option value="price-desc">Price: High to Low</option>
+                  <option value="leadTime-asc">Lead Time: Fastest</option>
+                  <option value="stock-desc">Stock: Highest</option>
+                </select>
+              </div>
+
               {/* Compare Toggle Bar */}
               <div className="flex items-center justify-between mb-6 pb-4 border-b border-slate-200">
                 <div className="text-slate-600">
@@ -1295,9 +1366,8 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                 </p>
                 <button
                   onClick={() => {
-                    handleClearFilters();
-                    setLocationFilter('all');
-                    setSellerFilter('all');
+                    // Clears every filter; the selected sort is deliberately kept.
+                    setView(prev => ({ ...prev, filters: {}, location: 'all', seller: 'all' }));
                   }}
                   className="text-blue-600 hover:text-blue-800"
                 >
@@ -1323,6 +1393,7 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                     <StandardSellerCard
                       seller={seller}
                       productSlug={productId || undefined}
+                      productUnit={product?.product?.unit ?? null}
                       rank={index === 0 ? 1 : undefined}
                       onRequestQuote={(s) => setInquiryModal({ open: true, seller: s as EnterpriseProductSeller })}
                       onViewDetails={(s) => {
@@ -1411,11 +1482,13 @@ ${inquiryNote ? `\nNote: ${inquiryNote}` : ''}`;
                       type="number"
                       value={inquiryQuantity}
                       onChange={(e) => setInquiryQuantity(Math.max(1, parseInt(e.target.value) || 1))}
-                      min={inquiryModal.seller.moq}
+                      min={usableQuantity(inquiryModal.seller.moq) ?? 1}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500"
                       data-testid="inquiry-quantity"
                     />
-                    <p className="text-xs text-slate-500 mt-1">MOQ: {inquiryModal.seller.moq}</p>
+                    {usableQuantity(inquiryModal.seller.moq) !== null && (
+                      <p className="text-xs text-slate-500 mt-1">MOQ: {usableQuantity(inquiryModal.seller.moq)}</p>
+                    )}
                   </div>
 
                   <div>
