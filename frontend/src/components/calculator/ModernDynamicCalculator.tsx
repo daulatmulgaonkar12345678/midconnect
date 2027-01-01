@@ -10,8 +10,7 @@ import {
   Scale,
   Sparkles
 } from 'lucide-react';
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || process.env.REACT_APP_BACKEND_URL || '';
+import { API_BASE_URL as API_URL } from '@/lib/apiBase';
 
 // ============================================================================
 // TYPES
@@ -72,7 +71,11 @@ interface Material {
   density?: number;
 }
 
-interface CalculationResult {
+// Exported so the product page can type the value this calculator hands back.
+// Named distinctly from MaterialCalculatorCard's CalculationResult, which has a
+// different field set (weight_per_piece/total_weight instead of
+// value_per_piece/total_value); importing that one would not typecheck.
+export interface DynamicCalculationResult {
   calculator_name: string;
   material_name?: string;
   calculated_value: number;
@@ -90,7 +93,7 @@ interface ModernDynamicCalculatorProps {
   calculatorId?: string;
   categoryId?: string;
   productName?: string; // For auto-selecting material based on product
-  onCalculate?: (result: CalculationResult) => void;
+  onCalculate?: (result: DynamicCalculationResult) => void;
   onMaterialChange?: (material: Material | null) => void; // Callback when material changes
   enableNavigation?: boolean; // Enable navigation to product page when material changes
   showPriceField?: boolean;
@@ -147,7 +150,7 @@ export default function ModernDynamicCalculator({
   const [isInitialized, setIsInitialized] = useState(false);
 
   // Result
-  const [result, setResult] = useState<CalculationResult | null>(null);
+  const [result, setResult] = useState<DynamicCalculationResult | null>(null);
 
   // Load calculator and data
   useEffect(() => {
