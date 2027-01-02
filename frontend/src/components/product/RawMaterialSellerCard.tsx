@@ -24,7 +24,10 @@ interface CalculationResult {
   field_summary: Record<string, string>;
 }
 
-interface Seller {
+// Exported as the page's type for one item of GET /api/calculator/sellers-by-product/{id}:
+// this interface was already written against that response (nullable seller fields,
+// rate plus the rate_per_unit/rate_per_kg aliases the backend sends).
+export interface Seller {
   _id: string;
   sellerId: string;
   sellerName?: string;
